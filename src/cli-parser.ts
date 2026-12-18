@@ -20,12 +20,13 @@ export function getHelpText(): string {
   return `Usage: mcp-route-proxy [options]
 
 Unified MCP proxy server that converges multiple homogeneous HTTP/SSE MCP instances
-behind a single MCP URL and routes every tool call via an injected required parameter.
+behind one fixed MCP URL and routes tool calls via an injected required parameter.
 
 Options:
-  -t, --target <id=url>        Downstream target mapping (repeatable).
-                               Optional URL transport prefix: sse+http://... or streamable+http://...
-      --targets <json>         JSON mapping ({"id":"url"}) or array ([{"id":"...","url":"..."}])
+  -t, --target <id=url>        Downstream target mapping (repeatable; <id> cannot contain spaces or "=")
+                               Optional prefix: sse+http(s)://... or streamable+http(s)://... (default: auto)
+      --targets <json>         JSON object ({"id":"url"}) or array:
+                               [{"id":"...","url":"...","transport":"auto|streamable-http|sse"}]
   -p, --port <number>          HTTP listen port (default: ${DEFAULT_PORT})
   -H, --host <host>            HTTP bind host (default: ${DEFAULT_HOST})
       --path <path>            Streamable HTTP endpoint path (default: ${DEFAULT_MCP_PATH})
@@ -35,15 +36,29 @@ Options:
       --stateless              Run Streamable HTTP in stateless mode
       --param <name>           Injected required routing parameter name (default: ${DEFAULT_ROUTE_PARAM})
       --param-description <d>  Custom description for the injected routing parameter
-      --allowed-hosts <csv>    Comma-separated allowed Host header values (for non-localhost binding)
-      --timeout <ms>           Downstream request/connect timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
-      --eager                  Connect to all downstream targets eagerly at startup
+      --allowed-hosts <csv>    Allowed Host header values (recommended when binding 0.0.0.0/::;
+                               also overrides automatic localhost Host header validation)
+      --timeout <ms>           Downstream connect/request timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
+      --eager                  Connect to all downstream targets eagerly at startup (default: lazy)
   -h, --help                   Show this help message
   -v, --version                Show version
+
+Endpoints (once listening):
+  Streamable HTTP:             http://<host>:<port>${DEFAULT_MCP_PATH} (POST/GET/DELETE; override with --path)
+  Legacy SSE:                  GET http://<host>:<port>${DEFAULT_SSE_PATH} + POST ${DEFAULT_MESSAGES_PATH} (omit with --no-sse)
+  Health check:                GET http://<host>:<port>/health -> { status, routeParam, targets, streamableHttp, sse }
+
+Notes for Agents & Operators:
+  - Downstream targets must expose identical tool schemas over http:// or https:// (stdio not supported).
+  - Tool definitions are fetched once from the first reachable target and cached (retried lazily if unavailable).
+  - Every tool gains required string parameter <routeParam> (no enum); invalid/missing values return available IDs.
+  - Exits non-zero on invalid CLI arguments or when --param collides with an existing tool parameter.
 
 Examples:
   npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp -t staging=http://127.0.0.1:4002/mcp
   npx mcp-route-proxy -p 3200 --param target_id -t a=sse+http://localhost:4001/sse -t b=http://localhost:4002/mcp
+  npx mcp-route-proxy --targets '[{"id":"a","url":"http://127.0.0.1:4001/mcp","transport":"streamable-http"}]'
+  npx mcp-route-proxy -H 0.0.0.0 --allowed-hosts localhost,host.docker.internal -t a=http://127.0.0.1:4001/mcp
 `;
 }
 

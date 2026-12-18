@@ -6,6 +6,7 @@ import {
   DEFAULT_PORT,
   DEFAULT_ROUTE_PARAM,
   DEFAULT_SSE_PATH,
+  getHelpText,
   parseCliArgs,
   parseTargetSpec
 } from '../src/cli-parser.js';
@@ -128,6 +129,17 @@ describe('parseCliArgs', () => {
   it('supports --help and --version without requiring targets', () => {
     expect(parseCliArgs(['--help'])).toEqual({ kind: 'help' });
     expect(parseCliArgs(['-v'])).toEqual({ kind: 'version' });
+  });
+
+  it('includes endpoints and agent usage notes in help output', () => {
+    const help = getHelpText();
+    expect(help).toContain('Endpoints (once listening):');
+    expect(help).toContain('/mcp');
+    expect(help).toContain('/sse');
+    expect(help).toContain('/health');
+    expect(help).toContain('--targets');
+    expect(help).toContain('--allowed-hosts');
+    expect(help).toContain('Notes for Agents & Operators:');
   });
 
   it('rejects duplicate ids, invalid param names, and colliding paths', () => {

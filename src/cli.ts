@@ -58,6 +58,7 @@ async function main(): Promise<void> {
       `Legacy SSE endpoint: ${running.sseUrl} (messages: ${config.messagesPath})`
     );
   }
+  logger.info(`Health check endpoint: ${running.healthUrl}`);
   logger.info(`Injected required route param: ${config.routeParamName}`);
   logger.info(
     `Configured targets (${config.targets.length}): ${config.targets

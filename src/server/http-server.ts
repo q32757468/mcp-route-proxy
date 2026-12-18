@@ -23,11 +23,14 @@ interface SseSession {
   closing: boolean;
 }
 
+const HEALTH_PATH = '/health';
+
 export interface RunningProxyServer {
   host: string;
   port: number;
   mcpUrl: string;
   sseUrl?: string;
+  healthUrl: string;
   httpServer: NodeHttpServer;
   close(): Promise<void>;
 }
@@ -97,7 +100,7 @@ export async function startProxyHttpServer(
   const sseSessions = new Map<string, SseSession>();
   let closed = false;
 
-  app.get('/health', (_req: Request, res: Response) => {
+  app.get(HEALTH_PATH, (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
       routeParam: config.routeParamName,
@@ -385,12 +388,14 @@ export async function startProxyHttpServer(
   const sseUrl = config.enableSse
     ? `http://${urlHost}:${boundPort}${config.ssePath}`
     : undefined;
+  const healthUrl = `http://${urlHost}:${boundPort}${HEALTH_PATH}`;
 
   return {
     host: config.host,
     port: boundPort,
     mcpUrl,
     sseUrl,
+    healthUrl,
     httpServer,
     async close(): Promise<void> {
       if (closed) {

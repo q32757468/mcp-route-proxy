@@ -341,6 +341,17 @@ describe('mcp-route-proxy end-to-end', () => {
     const proxy = await startProxyHttpServer(config, router, silentLogger);
     cleanups.push(() => proxy.close());
 
+    expect(proxy.healthUrl).toBe(`http://127.0.0.1:${proxy.port}/health`);
+    const healthRes = await fetch(proxy.healthUrl);
+    expect(healthRes.status).toBe(200);
+    await expect(healthRes.json()).resolves.toEqual({
+      status: 'ok',
+      routeParam: 'mcp_instance_id',
+      targets: ['alpha', 'beta'],
+      streamableHttp: '/mcp',
+      sse: '/sse'
+    });
+
     // Upstream 1: Streamable HTTP client
     const streamClient = new Client({ name: 'test-streamable', version: '1.0.0' });
     const streamTransport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl));
@@ -455,6 +466,17 @@ describe('mcp-route-proxy end-to-end', () => {
     const proxy = await startProxyHttpServer(config, router, silentLogger);
     cleanups.push(() => proxy.close());
 
+    expect(proxy.healthUrl).toBe(`http://127.0.0.1:${proxy.port}/health`);
+    const healthRes = await fetch(proxy.healthUrl);
+    expect(healthRes.status).toBe(200);
+    await expect(healthRes.json()).resolves.toEqual({
+      status: 'ok',
+      routeParam: 'mcp_instance_id',
+      targets: ['alpha'],
+      streamableHttp: '/mcp',
+      sse: null
+    });
+
     const client = new Client({ name: 'test-stateless', version: '1.0.0' });
     const transport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl));
     await client.connect(transport);
@@ -525,7 +547,7 @@ describe('mcp-route-proxy end-to-end', () => {
         })
     );
 
-    await new Promise<void>((resolve, reject) => {
+    const cliStdout = await new Promise<string>((resolve, reject) => {
       let stdout = '';
       let stderr = '';
       const timer = setTimeout(() => {
@@ -534,9 +556,9 @@ describe('mcp-route-proxy end-to-end', () => {
 
       child.stdout.on('data', (chunk) => {
         stdout += chunk.toString();
-        if (stdout.includes('Listening on http://')) {
+        if (stdout.includes('Configured targets (')) {
           clearTimeout(timer);
-          resolve();
+          resolve(stdout);
         }
       });
       child.stderr.on('data', (chunk) => {
@@ -547,6 +569,10 @@ describe('mcp-route-proxy end-to-end', () => {
         reject(new Error(`CLI exited early with code ${code}: ${stderr}`));
       });
     });
+
+    expect(cliStdout).toContain(`Streamable HTTP endpoint: http://127.0.0.1:${probe}/mcp`);
+    expect(cliStdout).toContain(`Legacy SSE endpoint: http://127.0.0.1:${probe}/sse`);
+    expect(cliStdout).toContain(`Health check endpoint: http://127.0.0.1:${probe}/health`);
 
     const healthRes = await fetch(`http://127.0.0.1:${probe}/health`);
     expect(healthRes.status).toBe(200);

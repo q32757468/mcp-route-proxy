@@ -41,8 +41,8 @@ npx mcp-route-proxy --targets '{"prod":"http://127.0.0.1:4001/mcp","staging":"ht
 
 ### CLI Options
 
-- `-t, --target <id=url>`: Downstream target mapping (repeatable). Optional transport prefix: `sse+http://...` or `streamable+http://...`.
-- `--targets <json>`: JSON object (`{"id":"url"}`) or array (`[{"id":"...","url":"..."}]`).
+- `-t, --target <id=url>`: Downstream target mapping (repeatable; `<id>` cannot contain spaces or `=`). Optional URL prefix: `sse+http(s)://...` or `streamable+http(s)://...` (`auto` by default).
+- `--targets <json>`: JSON object (`{"id":"url"}`) or array (`[{"id":"...","url":"...","transport":"auto|streamable-http|sse"}]`).
 - `-p, --port <number>`: HTTP listen port (default: `3100`).
 - `-H, --host <host>`: HTTP bind host (default: `127.0.0.1`).
 - `--path <path>`: Streamable HTTP endpoint path (default: `/mcp`).
@@ -52,11 +52,18 @@ npx mcp-route-proxy --targets '{"prod":"http://127.0.0.1:4001/mcp","staging":"ht
 - `--stateless`: Run Streamable HTTP in stateless mode.
 - `--param <name>`: Injected required routing parameter name (default: `mcp_instance_id`).
 - `--param-description <text>`: Custom description for the injected routing parameter.
-- `--allowed-hosts <csv>`: Comma-separated allowed `Host` header values (for non-localhost binding).
+- `--allowed-hosts <csv>`: Comma-separated allowed `Host` header values (recommended when binding `0.0.0.0` / `::`; also overrides automatic localhost `Host` validation).
 - `--timeout <ms>`: Downstream connect/request timeout in milliseconds (default: `30000`).
-- `--eager`: Connect to all downstream targets eagerly at startup.
+- `--eager`: Connect to all downstream targets eagerly at startup (default: lazy).
 - `-h, --help`: Show help.
 - `-v, --version`: Show version.
+
+### HTTP Endpoints & Agent Behavior
+
+- **Streamable HTTP**: `POST` / `GET` / `DELETE` `http://<host>:<port>/mcp` (override path with `--path`)
+- **Legacy SSE**: `GET http://<host>:<port>/sse` + `POST http://<host>:<port>/messages` (unless `--no-sse`)
+- **Health check**: `GET http://<host>:<port>/health` -> `{ status, routeParam, targets, streamableHttp, sse }`
+- **Routing & Caching**: Downstream instances must share identical tool schemas over `http://` or `https://` (`stdio` not yet supported). Schemas are fetched once from the first reachable target and cached (retried lazily on `tools/list` if unreachable at startup). Missing or unknown routing parameter values return an MCP tool error listing available instance IDs.
 
 ## Development & Tests
 
