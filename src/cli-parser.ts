@@ -17,7 +17,7 @@ const ROUTE_PARAM_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const TARGET_ID_REGEX = /^[^\s=]+$/;
 
 export function getHelpText(): string {
-  return `Usage: mcp-mux [options]
+  return `Usage: mcp-route-proxy [options]
 
 Unified MCP proxy server that converges multiple homogeneous HTTP/SSE MCP instances
 behind a single MCP URL and routes every tool call via an injected required parameter.
@@ -42,8 +42,8 @@ Options:
   -v, --version                Show version
 
 Examples:
-  npx mcp-mux -t prod=http://127.0.0.1:4001/mcp -t staging=http://127.0.0.1:4002/mcp
-  npx mcp-mux -p 3200 --param target_id -t a=sse+http://localhost:4001/sse -t b=http://localhost:4002/mcp
+  npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp -t staging=http://127.0.0.1:4002/mcp
+  npx mcp-route-proxy -p 3200 --param target_id -t a=sse+http://localhost:4001/sse -t b=http://localhost:4002/mcp
 `;
 }
 

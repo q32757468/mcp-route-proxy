@@ -18,7 +18,7 @@ export function createProxyMcpServer(
 ): Server {
   const server = new Server(
     {
-      name: identity.name ?? 'mcp-mux',
+      name: identity.name ?? 'mcp-route-proxy',
       version: identity.version ?? '0.1.0'
     },
     {

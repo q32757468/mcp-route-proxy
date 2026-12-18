@@ -7,9 +7,9 @@ import type { Logger } from './types.js';
 
 function createConsoleLogger(): Logger {
   return {
-    info: (message: string) => console.log(`[mcp-mux] ${message}`),
-    warn: (message: string) => console.warn(`[mcp-mux] WARN: ${message}`),
-    error: (message: string) => console.error(`[mcp-mux] ERROR: ${message}`)
+    info: (message: string) => console.log(`[mcp-route-proxy] ${message}`),
+    warn: (message: string) => console.warn(`[mcp-route-proxy] WARN: ${message}`),
+    error: (message: string) => console.error(`[mcp-route-proxy] ERROR: ${message}`)
   };
 }
 
@@ -98,7 +98,7 @@ main().catch((error) => {
     process.exit(1);
   }
   console.error(
-    `[mcp-mux] Fatal error: ${error instanceof Error ? error.stack ?? error.message : String(error)}`
+    `[mcp-route-proxy] Fatal error: ${error instanceof Error ? error.stack ?? error.message : String(error)}`
   );
   process.exit(1);
 });

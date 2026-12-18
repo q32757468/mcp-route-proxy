@@ -289,7 +289,7 @@ function getFirstText(result: Awaited<ReturnType<Client['callTool']>>): string {
   return content?.[0]?.text ?? '';
 }
 
-describe('mcp-mux end-to-end', () => {
+describe('mcp-route-proxy end-to-end', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {

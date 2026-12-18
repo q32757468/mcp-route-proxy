@@ -1,4 +1,4 @@
-# mcp-mux
+# mcp-route-proxy
 
 Unified MCP multiplexer/proxy server that converges multiple homogeneous MCP instances behind a single MCP endpoint and routes every tool call via an injected required parameter (default: `mcp_instance_id`).
 
@@ -24,19 +24,19 @@ pnpm build
 ### Run via CLI / npx
 
 ```bash
-# Start mcp-mux on http://127.0.0.1:3100 (Streamable HTTP: /mcp, SSE: /sse)
-npx mcp-mux -t alpha=http://127.0.0.1:4001/mcp -t beta=http://127.0.0.1:4002/sse
+# Start mcp-route-proxy on http://127.0.0.1:3100 (Streamable HTTP: /mcp, SSE: /sse)
+npx mcp-route-proxy -t alpha=http://127.0.0.1:4001/mcp -t beta=http://127.0.0.1:4002/sse
 
 # Or run from the local repository checkout after building
 npx . -t alpha=http://127.0.0.1:4001/mcp -t beta=http://127.0.0.1:4002/sse
 
 # Custom port and route parameter name
-npx mcp-mux -p 3200 --param target_id \
+npx mcp-route-proxy -p 3200 --param target_id \
   -t prod=http://127.0.0.1:4001/mcp \
   -t staging=sse+http://127.0.0.1:4002/sse
 
 # Pass targets as JSON
-npx mcp-mux --targets '{"prod":"http://127.0.0.1:4001/mcp","staging":"http://127.0.0.1:4002/mcp"}'
+npx mcp-route-proxy --targets '{"prod":"http://127.0.0.1:4001/mcp","staging":"http://127.0.0.1:4002/mcp"}'
 ```
 
 ### CLI Options

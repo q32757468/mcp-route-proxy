@@ -15,7 +15,7 @@ import {
 import type { DownstreamClient, HttpDownstreamTargetConfig } from '../types.js';
 
 const CLIENT_INFO = {
-  name: 'mcp-mux-client',
+  name: 'mcp-route-proxy-client',
   version: '0.1.0'
 };
 
