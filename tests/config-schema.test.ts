@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  CONFIG_SCHEMA_URL,
   generateConfigJsonSchema,
   ProxyConfigFileSchema,
   validateFinalProxyConfig
@@ -14,15 +15,17 @@ describe('config schema and JSON schema file', () => {
   it('keeps mcp-route-proxy.schema.json in sync with ProxyConfigFileSchema', () => {
     const schemaPath = path.join(rootDir, 'mcp-route-proxy.schema.json');
     const diskSchema = JSON.parse(readFileSync(schemaPath, 'utf8')) as Record<string, unknown>;
-    const schemaId =
-      typeof diskSchema.$id === 'string' ? diskSchema.$id : undefined;
-    const generated = generateConfigJsonSchema(schemaId);
+    expect(diskSchema.$id).toBe(CONFIG_SCHEMA_URL);
+    const generated = generateConfigJsonSchema();
     expect(diskSchema).toEqual(generated);
   });
 
   it('validates mcp-route-proxy.example.json cleanly', () => {
     const examplePath = path.join(rootDir, 'mcp-route-proxy.example.json');
-    const exampleJson = JSON.parse(readFileSync(examplePath, 'utf8')) as unknown;
+    const exampleJson = JSON.parse(readFileSync(examplePath, 'utf8')) as {
+      $schema?: string;
+    };
+    expect(exampleJson.$schema).toBe(CONFIG_SCHEMA_URL);
     const parsed = ProxyConfigFileSchema.parse(exampleJson);
     const finalConfig = validateFinalProxyConfig({
       host: parsed.host,

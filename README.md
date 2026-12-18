@@ -6,7 +6,7 @@ Unified MCP multiplexer/proxy server that converges multiple homogeneous Streama
 
 - **Single unified Streamable HTTP MCP entry point**: Exposes one fixed HTTP URL (`/mcp`, stateful by default or `--stateless`) while forwarding tools to multiple downstream Streamable HTTP MCP instances.
 - **Self-issued OAuth 2.0 (`client_credentials`) authentication**: Built-in `client_id` + `client_secret` token issuance (`POST /oauth/token`), HS256 JWT Bearer verification, and RFC 9728 / RFC 8414 discovery metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`).
-- **JSON configuration file + JSON Schema**: Supports full configuration via `-c, --config <path>` with strict validation and an accompanying [mcp-route-proxy.schema.json](mcp-route-proxy.schema.json) for IDE autocomplete and AI agent comprehension (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)).
+- **JSON configuration file + JSON Schema**: Supports full configuration via `-c, --config <path>` with strict validation and an accompanying [mcp-route-proxy.schema.json](https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json) for IDE autocomplete and AI agent comprehension (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)).
 - **Conflict-safe parameter injection**: Injects a required string parameter (`mcp_instance_id` by default, customizable via `--param`) without `enum` restrictions, detects schema naming collisions, and strips the routing parameter before forwarding calls downstream.
 
 ## Usage
@@ -24,7 +24,7 @@ Create a config file based on [mcp-route-proxy.example.json](mcp-route-proxy.exa
 
 ```json
 {
-  "$schema": "./mcp-route-proxy.schema.json",
+  "$schema": "https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json",
   "host": "127.0.0.1",
   "port": 3100,
   "mcpPath": "/mcp",

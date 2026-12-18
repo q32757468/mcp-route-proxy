@@ -1,5 +1,5 @@
 {
-  "$schema": "./mcp-route-proxy.schema.json",
+  "$schema": "https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json",
   "host": "127.0.0.1",
   "port": 3100,
   "mcpPath": "/mcp",

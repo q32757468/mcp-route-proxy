@@ -16,6 +16,8 @@ export const DEFAULT_TIMEOUT_MS = 30_000;
 export const DEFAULT_OAUTH_TOKEN_PATH = '/oauth/token';
 export const DEFAULT_OAUTH_TOKEN_TTL_SECONDS = 3600;
 export const MIN_SIGNING_SECRET_LENGTH = 16;
+export const CONFIG_SCHEMA_URL =
+  'https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json';
 
 export const ROUTE_PARAM_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 export const TARGET_ID_REGEX = /^[^\s=]+$/;
@@ -267,7 +269,9 @@ export const ProxyConfigFileSchema = z
 export type ProxyConfigFileInput = z.input<typeof ProxyConfigFileSchema>;
 export type ParsedProxyConfigFile = z.output<typeof ProxyConfigFileSchema>;
 
-export function generateConfigJsonSchema(schemaId?: string): Record<string, unknown> {
+export function generateConfigJsonSchema(
+  schemaId: string | undefined = CONFIG_SCHEMA_URL
+): Record<string, unknown> {
   const jsonSchema = z.toJSONSchema(ProxyConfigFileSchema, {
     io: 'input'
   }) as Record<string, unknown>;
