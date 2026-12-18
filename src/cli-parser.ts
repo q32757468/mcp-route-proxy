@@ -1,63 +1,93 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { parseArgs } from 'node:util';
+import type * as z from 'zod/v4';
+import {
+  DEFAULT_HOST,
+  DEFAULT_MCP_PATH,
+  DEFAULT_OAUTH_TOKEN_PATH,
+  DEFAULT_OAUTH_TOKEN_TTL_SECONDS,
+  DEFAULT_PORT,
+  DEFAULT_ROUTE_PARAM,
+  DEFAULT_ROUTE_PARAM_DESCRIPTION,
+  DEFAULT_TIMEOUT_MS,
+  normalizeEndpointPath,
+  normalizeTargetList,
+  OAUTH_CLIENT_ID_REGEX,
+  ProxyConfigFileSchema,
+  ROUTE_PARAM_REGEX,
+  TARGET_ID_REGEX,
+  TargetEntrySchema,
+  TargetsRecordSchema,
+  validateFinalProxyConfig,
+  validateHttpUrl,
+  type ParsedProxyConfigFile
+} from './config-schema.js';
 import type {
   DownstreamTargetConfig,
-  HttpTransportPreference,
+  OAuthAuthConfig,
+  OAuthClientConfig,
   ProxyConfig
 } from './types.js';
 
-export const DEFAULT_PORT = 3100;
-export const DEFAULT_HOST = '127.0.0.1';
-export const DEFAULT_MCP_PATH = '/mcp';
-export const DEFAULT_SSE_PATH = '/sse';
-export const DEFAULT_MESSAGES_PATH = '/messages';
-export const DEFAULT_ROUTE_PARAM = 'mcp_instance_id';
-export const DEFAULT_TIMEOUT_MS = 30_000;
-
-const ROUTE_PARAM_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
-const TARGET_ID_REGEX = /^[^\s=]+$/;
+export {
+  DEFAULT_HOST,
+  DEFAULT_MCP_PATH,
+  DEFAULT_OAUTH_TOKEN_PATH,
+  DEFAULT_OAUTH_TOKEN_TTL_SECONDS,
+  DEFAULT_PORT,
+  DEFAULT_ROUTE_PARAM,
+  DEFAULT_ROUTE_PARAM_DESCRIPTION,
+  DEFAULT_TIMEOUT_MS
+};
 
 export function getHelpText(): string {
   return `Usage: mcp-route-proxy [options]
 
-Unified MCP proxy server that converges multiple homogeneous HTTP/SSE MCP instances
-behind one fixed MCP URL and routes tool calls via an injected required parameter.
+Unified Streamable HTTP MCP proxy server that converges multiple homogeneous MCP instances
+behind one fixed MCP URL, routes tool calls via an injected required parameter, and supports
+optional self-issued OAuth 2.0 (client_credentials) authentication.
 
 Options:
-  -t, --target <id=url>        Downstream target mapping (repeatable; <id> cannot contain spaces or "=")
-                               Optional prefix: sse+http(s)://... or streamable+http(s)://... (default: auto)
-      --targets <json>         JSON object ({"id":"url"}) or array:
-                               [{"id":"...","url":"...","transport":"auto|streamable-http|sse"}]
-  -p, --port <number>          HTTP listen port (default: ${DEFAULT_PORT})
-  -H, --host <host>            HTTP bind host (default: ${DEFAULT_HOST})
-      --path <path>            Streamable HTTP endpoint path (default: ${DEFAULT_MCP_PATH})
-      --sse-path <path>        Legacy SSE endpoint path (default: ${DEFAULT_SSE_PATH})
-      --messages-path <path>   Legacy SSE POST messages path (default: ${DEFAULT_MESSAGES_PATH})
-      --no-sse                 Disable legacy SSE transport endpoints
-      --stateless              Run Streamable HTTP in stateless mode
-      --param <name>           Injected required routing parameter name (default: ${DEFAULT_ROUTE_PARAM})
-      --param-description <d>  Custom description for the injected routing parameter
-      --allowed-hosts <csv>    Allowed Host header values (recommended when binding 0.0.0.0/::;
-                               also overrides automatic localhost Host header validation)
-      --timeout <ms>           Downstream connect/request timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
-      --eager                  Connect to all downstream targets eagerly at startup (default: lazy)
-  -h, --help                   Show this help message
-  -v, --version                Show version
+  -c, --config <path>            Path to JSON config file (validated against mcp-route-proxy.schema.json)
+  -t, --target <id=url>          Downstream Streamable HTTP target mapping (repeatable; <id> has no spaces or "=")
+      --targets <json>           JSON object ({"id":"url"}) or array ([{"id":"...","url":"..."}])
+  -p, --port <number>            HTTP listen port (default: ${DEFAULT_PORT})
+  -H, --host <host>              HTTP bind host (default: ${DEFAULT_HOST})
+      --path <path>              Streamable HTTP MCP endpoint path (default: ${DEFAULT_MCP_PATH})
+      --stateless                Run Streamable HTTP in stateless mode
+      --param <name>             Injected required routing parameter name (default: ${DEFAULT_ROUTE_PARAM})
+      --param-description <text> Custom description for the injected routing parameter
+      --allowed-hosts <csv>      Allowed Host header values (recommended when binding 0.0.0.0/::;
+                                 also overrides automatic localhost Host header validation)
+      --timeout <ms>             Downstream connect/request timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
+      --eager                    Connect to all downstream targets eagerly at startup (default: lazy)
+      --oauth-client <id:sec>    Authorized OAuth 2.0 client_id:client_secret pair (repeatable)
+      --oauth-token-path <path>  Self-issued OAuth 2.0 token endpoint path (default: ${DEFAULT_OAUTH_TOKEN_PATH})
+      --oauth-token-ttl <sec>    Issued Bearer token lifetime in seconds (default: ${DEFAULT_OAUTH_TOKEN_TTL_SECONDS})
+      --oauth-issuer <url>       Explicit OAuth issuer URL (defaults to incoming request origin)
+      --oauth-signing-secret <s> HMAC-SHA256 secret (>= 16 chars) for signing JWT access tokens
+      --oauth-scope <scope>      Required OAuth scope on incoming Bearer tokens (repeatable)
+      --no-auth                  Disable OAuth authentication even if enabled in --config
+  -h, --help                     Show help message
+  -v, --version                  Show version
 
 Endpoints (once listening):
-  Streamable HTTP:             http://<host>:<port>${DEFAULT_MCP_PATH} (POST/GET/DELETE; override with --path)
-  Legacy SSE:                  GET http://<host>:<port>${DEFAULT_SSE_PATH} + POST ${DEFAULT_MESSAGES_PATH} (omit with --no-sse)
-  Health check:                GET http://<host>:<port>/health -> { status, routeParam, targets, streamableHttp, sse }
+  Streamable HTTP:               http://<host>:<port>${DEFAULT_MCP_PATH} (POST/GET/DELETE; override with --path)
+  OAuth Token (when enabled):    POST http://<host>:<port>${DEFAULT_OAUTH_TOKEN_PATH} (grant_type=client_credentials)
+  Health check:                  GET http://<host>:<port>/health
 
 Notes for Agents & Operators:
-  - Downstream targets must expose identical tool schemas over http:// or https:// (stdio not supported).
+  - Downstream targets must expose identical tool schemas over Streamable HTTP (http:// or https://).
   - Tool definitions are fetched once from the first reachable target and cached (retried lazily if unavailable).
   - Every tool gains required string parameter <routeParam> (no enum); invalid/missing values return available IDs.
-  - Exits non-zero on invalid CLI arguments or when --param collides with an existing tool parameter.
+  - CLI options override values loaded from --config.
+  - Exits non-zero on invalid config/arguments or when --param collides with an existing tool parameter.
 
 Examples:
+  npx mcp-route-proxy -c ./mcp-route-proxy.config.json
   npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp -t staging=http://127.0.0.1:4002/mcp
-  npx mcp-route-proxy -p 3200 --param target_id -t a=sse+http://localhost:4001/sse -t b=http://localhost:4002/mcp
-  npx mcp-route-proxy --targets '[{"id":"a","url":"http://127.0.0.1:4001/mcp","transport":"streamable-http"}]'
+  npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp --oauth-client agent=super-secret
   npx mcp-route-proxy -H 0.0.0.0 --allowed-hosts localhost,host.docker.internal -t a=http://127.0.0.1:4001/mcp
 `;
 }
@@ -74,57 +104,13 @@ export type CliParseOutcome =
   | { kind: 'version' }
   | { kind: 'run'; config: ProxyConfig };
 
-function normalizeUrlAndTransport(
-  rawUrl: string,
-  explicitTransport?: HttpTransportPreference
-): { url: string; httpTransport: HttpTransportPreference } {
-  let prefixTransport: HttpTransportPreference | undefined;
-  let urlStr = rawUrl.trim();
-
-  if (urlStr.startsWith('sse+')) {
-    prefixTransport = 'sse';
-    urlStr = urlStr.slice('sse+'.length);
-  } else if (urlStr.startsWith('streamable+')) {
-    prefixTransport = 'streamable-http';
-    urlStr = urlStr.slice('streamable+'.length);
-  } else if (urlStr.startsWith('http+http://') || urlStr.startsWith('http+https://')) {
-    prefixTransport = 'streamable-http';
-    urlStr = urlStr.slice('http+'.length);
-  }
-
-  if (
-    explicitTransport &&
-    explicitTransport !== 'auto' &&
-    prefixTransport &&
-    explicitTransport !== prefixTransport
-  ) {
-    throw new CliArgumentError(
-      `Conflicting transport "${explicitTransport}" for URL "${rawUrl}"`
-    );
-  }
-
-  const httpTransport: HttpTransportPreference =
-    explicitTransport && explicitTransport !== 'auto'
-      ? explicitTransport
-      : (prefixTransport ?? explicitTransport ?? 'auto');
-
-  let parsed: URL;
-  try {
-    parsed = new URL(urlStr);
-  } catch {
-    throw new CliArgumentError(`Invalid target URL: "${rawUrl}"`);
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new CliArgumentError(
-      `Unsupported URL protocol "${parsed.protocol}" in "${rawUrl}". Only http:// and https:// are supported.`
-    );
-  }
-
-  return {
-    url: parsed.toString(),
-    httpTransport
-  };
+function formatZodIssues(issues: z.core.$ZodIssue[]): string {
+  return issues
+    .map((issue) => {
+      const pathStr = issue.path.length > 0 ? issue.path.join('.') : '<root>';
+      return `${pathStr}: ${issue.message}`;
+    })
+    .join('; ');
 }
 
 export function parseTargetSpec(spec: string): DownstreamTargetConfig {
@@ -147,13 +133,38 @@ export function parseTargetSpec(spec: string): DownstreamTargetConfig {
     throw new CliArgumentError(`Missing URL for target "${id}"`);
   }
 
-  const { url, httpTransport } = normalizeUrlAndTransport(rawUrl);
-  return {
-    id,
-    transportType: 'http',
-    url,
-    httpTransport
-  };
+  try {
+    return {
+      id,
+      transportType: 'http',
+      url: validateHttpUrl(rawUrl, `target "${id}"`)
+    };
+  } catch (error) {
+    throw new CliArgumentError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+export function parseOAuthClientSpec(spec: string): OAuthClientConfig {
+  const colonIndex = spec.indexOf(':');
+  if (colonIndex <= 0) {
+    throw new CliArgumentError(
+      `Invalid --oauth-client "${spec}". Expected format: <clientId>:<clientSecret>`
+    );
+  }
+
+  const clientId = spec.slice(0, colonIndex).trim();
+  const clientSecret = spec.slice(colonIndex + 1);
+
+  if (!OAUTH_CLIENT_ID_REGEX.test(clientId)) {
+    throw new CliArgumentError(
+      `Invalid OAuth clientId "${clientId}". Must be non-empty and must not contain ":" or whitespace.`
+    );
+  }
+  if (!clientSecret) {
+    throw new CliArgumentError(`Missing clientSecret for OAuth client "${clientId}"`);
+  }
+
+  return { clientId, clientSecret };
 }
 
 function parseTargetsJson(rawJson: string): DownstreamTargetConfig[] {
@@ -166,78 +177,69 @@ function parseTargetsJson(rawJson: string): DownstreamTargetConfig[] {
     );
   }
 
-  const results: DownstreamTargetConfig[] = [];
-
   if (Array.isArray(parsed)) {
-    for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        throw new CliArgumentError('Each item in --targets array must be an object.');
-      }
-      const record = entry as Record<string, unknown>;
-      if (typeof record.id !== 'string' || typeof record.url !== 'string') {
-        throw new CliArgumentError(
-          'Each item in --targets array must have string "id" and "url" fields.'
-        );
-      }
-      const id = record.id.trim();
-      if (!TARGET_ID_REGEX.test(id)) {
-        throw new CliArgumentError(`Invalid target id "${id}" in --targets`);
-      }
-      const transport = record.transport;
-      if (
-        transport !== undefined &&
-        transport !== 'auto' &&
-        transport !== 'streamable-http' &&
-        transport !== 'sse'
-      ) {
-        throw new CliArgumentError(
-          `Invalid transport "${String(transport)}" for target "${id}". Use "auto", "streamable-http", or "sse".`
-        );
-      }
-      const normalized = normalizeUrlAndTransport(record.url, transport);
-      results.push({
-        id,
-        transportType: 'http',
-        url: normalized.url,
-        httpTransport: normalized.httpTransport
-      });
+    const validated = TargetEntrySchema.array().safeParse(parsed);
+    if (!validated.success) {
+      throw new CliArgumentError(
+        `Invalid --targets array: ${formatZodIssues(validated.error.issues)}`
+      );
     }
-    return results;
+    try {
+      return normalizeTargetList(validated.data);
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
   }
 
   if (parsed && typeof parsed === 'object') {
-    for (const [rawId, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
-      const id = rawId.trim();
-      if (!TARGET_ID_REGEX.test(id)) {
-        throw new CliArgumentError(`Invalid target id "${id}" in --targets`);
-      }
-      if (typeof rawVal !== 'string') {
-        throw new CliArgumentError(
-          `Value for target "${id}" in --targets object must be a URL string.`
-        );
-      }
-      const normalized = normalizeUrlAndTransport(rawVal);
-      results.push({
-        id,
-        transportType: 'http',
-        url: normalized.url,
-        httpTransport: normalized.httpTransport
-      });
+    const validated = TargetsRecordSchema.safeParse(parsed);
+    if (!validated.success) {
+      throw new CliArgumentError(
+        `Invalid --targets object: ${formatZodIssues(validated.error.issues)}`
+      );
     }
-    return results;
+    try {
+      return normalizeTargetList(validated.data);
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
   }
 
   throw new CliArgumentError('--targets must be a JSON object or array.');
 }
 
-function normalizePath(value: string, flagName: string): string {
-  const trimmed = value.trim();
-  if (!trimmed.startsWith('/')) {
-    throw new CliArgumentError(`${flagName} must start with "/", got "${value}"`);
+function loadConfigFile(rawPath: string, cwd: string): ParsedProxyConfigFile {
+  const resolvedPath = path.resolve(cwd, rawPath);
+  let rawContent: string;
+  try {
+    rawContent = readFileSync(resolvedPath, 'utf8');
+  } catch (error) {
+    throw new CliArgumentError(
+      `Failed to read config file "${resolvedPath}": ${error instanceof Error ? error.message : String(error)}`
+    );
   }
-  return trimmed.length > 1 && trimmed.endsWith('/')
-    ? trimmed.slice(0, -1)
-    : trimmed;
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawContent);
+  } catch (error) {
+    throw new CliArgumentError(
+      `Invalid JSON in config file "${resolvedPath}": ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+
+  const validated = ProxyConfigFileSchema.safeParse(parsedJson);
+  if (!validated.success) {
+    throw new CliArgumentError(
+      `Invalid config file "${resolvedPath}": ${formatZodIssues(validated.error.issues)}`
+    );
+  }
+
+  return validated.data;
 }
 
 function parsePositiveInt(value: string, flagName: string, max?: number): number {
@@ -255,7 +257,10 @@ function parsePositiveInt(value: string, flagName: string, max?: number): number
   return num;
 }
 
-export function parseCliArgs(argv: string[]): CliParseOutcome {
+export function parseCliArgs(
+  argv: string[],
+  options: { cwd?: string } = {}
+): CliParseOutcome {
   let parsed: ReturnType<typeof parseArgs>;
   try {
     parsed = parseArgs({
@@ -263,20 +268,25 @@ export function parseCliArgs(argv: string[]): CliParseOutcome {
       strict: true,
       allowPositionals: false,
       options: {
+        config: { type: 'string', short: 'c' },
         target: { type: 'string', short: 't', multiple: true },
         targets: { type: 'string' },
         port: { type: 'string', short: 'p' },
         host: { type: 'string', short: 'H' },
         path: { type: 'string' },
-        'sse-path': { type: 'string' },
-        'messages-path': { type: 'string' },
-        'no-sse': { type: 'boolean' },
         stateless: { type: 'boolean' },
         param: { type: 'string' },
         'param-description': { type: 'string' },
         'allowed-hosts': { type: 'string' },
         timeout: { type: 'string' },
         eager: { type: 'boolean' },
+        'oauth-client': { type: 'string', multiple: true },
+        'oauth-token-path': { type: 'string' },
+        'oauth-token-ttl': { type: 'string' },
+        'oauth-issuer': { type: 'string' },
+        'oauth-signing-secret': { type: 'string' },
+        'oauth-scope': { type: 'string', multiple: true },
+        'no-auth': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' }
       }
@@ -295,74 +305,78 @@ export function parseCliArgs(argv: string[]): CliParseOutcome {
     return { kind: 'version' };
   }
 
-  const targetList: DownstreamTargetConfig[] = [];
-  const seenIds = new Set<string>();
+  const fileConfig =
+    typeof values.config === 'string'
+      ? loadConfigFile(values.config, options.cwd ?? process.cwd())
+      : undefined;
 
-  const addTarget = (target: DownstreamTargetConfig) => {
-    if (seenIds.has(target.id)) {
-      throw new CliArgumentError(`Duplicate target id "${target.id}"`);
-    }
-    seenIds.add(target.id);
-    targetList.push(target);
-  };
+  const hasCliTargets =
+    typeof values.targets === 'string' ||
+    (Array.isArray(values.target) && values.target.length > 0);
 
-  if (typeof values.targets === 'string') {
-    for (const target of parseTargetsJson(values.targets)) {
-      addTarget(target);
-    }
-  }
+  let targetList: DownstreamTargetConfig[] = [];
+  if (hasCliTargets) {
+    const seenIds = new Set<string>();
+    const addTarget = (target: DownstreamTargetConfig) => {
+      if (seenIds.has(target.id)) {
+        throw new CliArgumentError(`Duplicate target id "${target.id}"`);
+      }
+      seenIds.add(target.id);
+      targetList.push(target);
+    };
 
-  if (Array.isArray(values.target)) {
-    for (const spec of values.target) {
-      if (typeof spec === 'string') {
-        addTarget(parseTargetSpec(spec));
+    if (typeof values.targets === 'string') {
+      for (const target of parseTargetsJson(values.targets)) {
+        addTarget(target);
       }
     }
-  }
 
-  if (targetList.length === 0) {
-    throw new CliArgumentError(
-      'At least one downstream target is required. Pass --target <id>=<url> (or --targets <json>).'
-    );
+    if (Array.isArray(values.target)) {
+      for (const spec of values.target) {
+        if (typeof spec === 'string') {
+          addTarget(parseTargetSpec(spec));
+        }
+      }
+    }
+  } else if (fileConfig?.targets) {
+    try {
+      targetList = normalizeTargetList(fileConfig.targets);
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
   }
 
   const port =
     typeof values.port === 'string'
       ? parsePositiveInt(values.port, '--port', 65535)
-      : DEFAULT_PORT;
+      : (fileConfig?.port ?? DEFAULT_PORT);
 
   const host =
-    typeof values.host === 'string' && values.host.trim().length > 0
+    typeof values.host === 'string'
       ? values.host.trim()
-      : DEFAULT_HOST;
+      : (fileConfig?.host ?? DEFAULT_HOST);
+  if (host.length === 0) {
+    throw new CliArgumentError('--host must not be empty.');
+  }
 
-  const mcpPath = normalizePath(
-    typeof values.path === 'string' ? values.path : DEFAULT_MCP_PATH,
-    '--path'
-  );
-  const ssePath = normalizePath(
-    typeof values['sse-path'] === 'string' ? values['sse-path'] : DEFAULT_SSE_PATH,
-    '--sse-path'
-  );
-  const messagesPath = normalizePath(
-    typeof values['messages-path'] === 'string'
-      ? values['messages-path']
-      : DEFAULT_MESSAGES_PATH,
-    '--messages-path'
-  );
-
-  const enableSse = values['no-sse'] !== true;
-  if (enableSse) {
-    const distinct = new Set([mcpPath, ssePath, messagesPath]);
-    if (distinct.size < 3) {
-      throw new CliArgumentError(
-        `Endpoint paths must be distinct: --path (${mcpPath}), --sse-path (${ssePath}), --messages-path (${messagesPath})`
-      );
-    }
+  let mcpPath: string;
+  try {
+    mcpPath = normalizeEndpointPath(
+      typeof values.path === 'string'
+        ? values.path
+        : (fileConfig?.mcpPath ?? DEFAULT_MCP_PATH),
+      '--path'
+    );
+  } catch (error) {
+    throw new CliArgumentError(error instanceof Error ? error.message : String(error));
   }
 
   const routeParamName =
-    typeof values.param === 'string' ? values.param.trim() : DEFAULT_ROUTE_PARAM;
+    typeof values.param === 'string'
+      ? values.param.trim()
+      : (fileConfig?.routeParamName ?? DEFAULT_ROUTE_PARAM);
   if (!ROUTE_PARAM_REGEX.test(routeParamName)) {
     throw new CliArgumentError(
       `Invalid --param "${routeParamName}". Must start with a letter and contain only [a-zA-Z0-9_-] (max 64 chars).`
@@ -373,7 +387,7 @@ export function parseCliArgs(argv: string[]): CliParseOutcome {
     typeof values['param-description'] === 'string' &&
     values['param-description'].trim().length > 0
       ? values['param-description'].trim()
-      : `Target MCP instance ID specified in the current task context for routing.`;
+      : (fileConfig?.routeParamDescription ?? DEFAULT_ROUTE_PARAM_DESCRIPTION);
 
   const allowedHosts =
     typeof values['allowed-hosts'] === 'string'
@@ -381,29 +395,112 @@ export function parseCliArgs(argv: string[]): CliParseOutcome {
           .split(',')
           .map((item) => item.trim())
           .filter((item) => item.length > 0)
-      : undefined;
+      : fileConfig?.allowedHosts;
 
   const timeoutMs =
     typeof values.timeout === 'string'
       ? parsePositiveInt(values.timeout, '--timeout')
-      : DEFAULT_TIMEOUT_MS;
+      : (fileConfig?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 
-  return {
-    kind: 'run',
-    config: {
+  const stateless =
+    values.stateless === true ? true : (fileConfig?.stateless ?? false);
+  const eagerConnect =
+    values.eager === true ? true : (fileConfig?.eagerConnect ?? false);
+
+  const cliOAuthClients: OAuthClientConfig[] = Array.isArray(values['oauth-client'])
+    ? values['oauth-client']
+        .filter((spec): spec is string => typeof spec === 'string')
+        .map(parseOAuthClientSpec)
+    : [];
+
+  const cliOAuthScopes = Array.isArray(values['oauth-scope'])
+    ? values['oauth-scope']
+        .filter((s): s is string => typeof s === 'string')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+    : undefined;
+
+  const hasAnyCliOAuthOption =
+    cliOAuthClients.length > 0 ||
+    typeof values['oauth-token-path'] === 'string' ||
+    typeof values['oauth-token-ttl'] === 'string' ||
+    typeof values['oauth-issuer'] === 'string' ||
+    typeof values['oauth-signing-secret'] === 'string' ||
+    (cliOAuthScopes !== undefined && cliOAuthScopes.length > 0);
+
+  if (values['no-auth'] === true && hasAnyCliOAuthOption) {
+    throw new CliArgumentError('Cannot combine --no-auth with --oauth-* options.');
+  }
+
+  let auth: OAuthAuthConfig | undefined;
+  const authEnabled =
+    values['no-auth'] === true
+      ? false
+      : hasAnyCliOAuthOption
+        ? true
+        : (fileConfig?.auth?.enabled ?? false);
+
+  if (authEnabled) {
+    const fileAuth = fileConfig?.auth;
+    const tokenPath =
+      typeof values['oauth-token-path'] === 'string'
+        ? values['oauth-token-path']
+        : (fileAuth?.tokenPath ?? DEFAULT_OAUTH_TOKEN_PATH);
+
+    const tokenTtlSeconds =
+      typeof values['oauth-token-ttl'] === 'string'
+        ? parsePositiveInt(values['oauth-token-ttl'], '--oauth-token-ttl')
+        : (fileAuth?.tokenTtlSeconds ?? DEFAULT_OAUTH_TOKEN_TTL_SECONDS);
+
+    const issuer =
+      typeof values['oauth-issuer'] === 'string'
+        ? values['oauth-issuer']
+        : fileAuth?.issuer;
+
+    const signingSecret =
+      typeof values['oauth-signing-secret'] === 'string'
+        ? values['oauth-signing-secret']
+        : fileAuth?.signingSecret;
+
+    const requiredScopes =
+      cliOAuthScopes && cliOAuthScopes.length > 0
+        ? cliOAuthScopes
+        : fileAuth?.requiredScopes;
+
+    const clients =
+      cliOAuthClients.length > 0 ? cliOAuthClients : (fileAuth?.clients ?? []);
+
+    auth = {
+      tokenPath,
+      tokenTtlSeconds,
+      ...(issuer !== undefined ? { issuer } : {}),
+      ...(signingSecret !== undefined ? { signingSecret } : {}),
+      ...(requiredScopes && requiredScopes.length > 0 ? { requiredScopes } : {}),
+      clients
+    };
+  }
+
+  let finalConfig: ProxyConfig;
+  try {
+    finalConfig = validateFinalProxyConfig({
       host,
       port,
       mcpPath,
-      ssePath,
-      messagesPath,
-      enableSse,
-      stateless: values.stateless === true,
+      stateless,
       routeParamName,
       routeParamDescription,
       allowedHosts: allowedHosts && allowedHosts.length > 0 ? allowedHosts : undefined,
       timeoutMs,
-      eagerConnect: values.eager === true,
-      targets: targetList
-    }
+      eagerConnect,
+      targets: targetList,
+      ...(auth ? { auth } : {})
+    });
+  } catch (error) {
+    throw new CliArgumentError(error instanceof Error ? error.message : String(error));
+  }
+
+  return {
+    kind: 'run',
+    config: finalConfig
   };
 }

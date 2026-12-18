@@ -1,4 +1,3 @@
-import { SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpError, ErrorCode, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { connectHttpDownstream } from './downstream/http-client.js';
@@ -31,9 +30,6 @@ function defaultConnector(
 
 function isSessionExpiredOrClosedError(error: unknown): boolean {
   if (error instanceof StreamableHTTPError && error.code === 404) {
-    return true;
-  }
-  if (error instanceof SseError && error.code === 404) {
     return true;
   }
   if (error instanceof McpError && error.code === ErrorCode.ConnectionClosed) {

@@ -53,9 +53,9 @@ async function main(): Promise<void> {
   logger.info(
     `Streamable HTTP endpoint: ${running.mcpUrl} (${config.stateless ? 'stateless' : 'stateful'})`
   );
-  if (running.sseUrl) {
+  if (running.tokenUrl && config.auth) {
     logger.info(
-      `Legacy SSE endpoint: ${running.sseUrl} (messages: ${config.messagesPath})`
+      `OAuth 2.0 client_credentials token endpoint: ${running.tokenUrl} (${config.auth.clients.length} client(s), ttl=${config.auth.tokenTtlSeconds}s)`
     );
   }
   logger.info(`Health check endpoint: ${running.healthUrl}`);

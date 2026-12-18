@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "Optional JSON Schema URI for editor validation and agent comprehension.",
+      "type": "string"
+    },
+    "host": {
+      "default": "127.0.0.1",
+      "description": "HTTP bind host address (e.g., \"127.0.0.1\" for local loopback or \"0.0.0.0\" for all interfaces).",
+      "type": "string",
+      "minLength": 1
+    },
+    "port": {
+      "default": 3100,
+      "description": "HTTP listen port (1-65535).",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "mcpPath": {
+      "default": "/mcp",
+      "description": "Streamable HTTP MCP endpoint path (POST/GET/DELETE).",
+      "type": "string",
+      "pattern": "^\\/.*$"
+    },
+    "stateless": {
+      "default": false,
+      "description": "When true, runs Streamable HTTP in stateless mode without server-side session state.",
+      "type": "boolean"
+    },
+    "routeParamName": {
+      "default": "mcp_instance_id",
+      "description": "Required string parameter name injected into every proxied tool inputSchema for routing.",
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+    },
+    "routeParamDescription": {
+      "default": "Target MCP instance ID specified in the current task context for routing.",
+      "description": "Description shown to LLM callers for the injected routing parameter.",
+      "type": "string",
+      "minLength": 1
+    },
+    "allowedHosts": {
+      "description": "Allowed HTTP Host header values (recommended when binding 0.0.0.0 or ::; overrides automatic localhost Host validation).",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "timeoutMs": {
+      "default": 30000,
+      "description": "Downstream connect and request timeout in milliseconds.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "eagerConnect": {
+      "default": false,
+      "description": "When true, connects to all downstream targets eagerly at startup instead of lazily on first request.",
+      "type": "boolean"
+    },
+    "targets": {
+      "description": "Downstream homogeneous MCP Streamable HTTP targets (array of {id, url} or object map {\"id\": \"url\"}). Required unless supplied via CLI --target/--targets.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^\\s=]+$",
+                "description": "Unique instance ID passed via the injected routing parameter (must not contain whitespace or \"=\")."
+              },
+              "url": {
+                "type": "string",
+                "pattern": "^https?:\\/\\/",
+                "description": "Downstream MCP Streamable HTTP endpoint URL (http:// or https://)."
+              }
+            },
+            "required": [
+              "id",
+              "url"
+            ],
+            "additionalProperties": false,
+            "description": "Downstream homogeneous MCP Streamable HTTP target."
+          }
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s=]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^https?:\\/\\/"
+          },
+          "description": "Mapping from downstream target ID to its Streamable HTTP URL."
+        }
+      ]
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether self-issued OAuth 2.0 Bearer authentication is enforced on the MCP endpoint.",
+          "type": "boolean"
+        },
+        "tokenPath": {
+          "default": "/oauth/token",
+          "description": "HTTP path for the self-issued OAuth 2.0 token endpoint (POST, grant_type=client_credentials).",
+          "type": "string",
+          "pattern": "^\\/.*$"
+        },
+        "tokenTtlSeconds": {
+          "default": 3600,
+          "description": "Issued access token lifetime in seconds (expires_in).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "issuer": {
+          "description": "Optional explicit OAuth issuer base URL (e.g., \"https://mcp.example.com\"). Defaults to the incoming request origin.",
+          "type": "string",
+          "pattern": "^https?:\\/\\/"
+        },
+        "signingSecret": {
+          "description": "Optional HMAC-SHA256 secret (at least 16 characters) for signing JWT access tokens. If omitted, a random secret is generated on startup.",
+          "type": "string",
+          "minLength": 16
+        },
+        "requiredScopes": {
+          "description": "Optional OAuth scopes required on every incoming Bearer token to access the MCP endpoint.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "clients": {
+          "default": [],
+          "description": "Authorized OAuth 2.0 client_id + client_secret pairs. At least one client is required when auth.enabled is true.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "clientId": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^:\\s]+$",
+                "description": "OAuth 2.0 client_id used by callers in client_credentials requests (must not contain \":\" or whitespace)."
+              },
+              "clientSecret": {
+                "type": "string",
+                "minLength": 1,
+                "description": "OAuth 2.0 client_secret paired with clientId."
+              },
+              "description": {
+                "description": "Optional human-readable label identifying the client or agent.",
+                "type": "string"
+              },
+              "scopes": {
+                "description": "Optional OAuth scopes allowed for this client. Omit to allow any requested or default required scopes.",
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "required": [
+              "clientId",
+              "clientSecret"
+            ],
+            "additionalProperties": false,
+            "description": "Single OAuth 2.0 client_credentials credential pair."
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "Self-issued OAuth 2.0 (client_credentials) authentication configuration."
+    }
+  },
+  "additionalProperties": false,
+  "title": "mcp-route-proxy configuration",
+  "description": "Configuration schema for mcp-route-proxy, a unified Streamable HTTP MCP multiplexer/proxy with parameter-based routing and self-issued OAuth 2.0 client_credentials authentication."
+}

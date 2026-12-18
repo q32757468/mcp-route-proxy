@@ -1,14 +1,16 @@
 import { spawn } from 'node:child_process';
+import { createHmac, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server as NodeHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ClientCredentialsProvider } from '@modelcontextprotocol/sdk/client/auth-extensions.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CallToolRequestSchema,
@@ -16,7 +18,6 @@ import {
   ListToolsRequestSchema
 } from '@modelcontextprotocol/sdk/types.js';
 import type { Request, Response } from 'express';
-import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TargetRouter } from '../src/router.js';
 import { startProxyHttpServer } from '../src/server/http-server.js';
@@ -225,114 +226,54 @@ async function startMockStreamableDownstream(
   };
 }
 
-async function startMockSseDownstream(
-  instanceId: string,
-  port = 0
-): Promise<MockDownstreamHandle> {
-  const store = new Map<string, string>();
-  const app = createMcpExpressApp({ host: '127.0.0.1' });
-  const sessions = new Map<
-    string,
-    { server: Server; transport: SSEServerTransport }
-  >();
-
-  app.get('/sse', async (_req: Request, res: Response) => {
-    const transport = new SSEServerTransport('/messages', res);
-    const server = createMockMcpServer(instanceId, store);
-    sessions.set(transport.sessionId, { server, transport });
-    res.on('close', () => {
-      sessions.delete(transport.sessionId);
-      void server.close().catch(() => {});
-    });
-    await server.connect(transport);
-  });
-
-  app.post('/messages', async (req: Request, res: Response) => {
-    const sid = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
-    const session = sessions.get(sid);
-    if (!session) {
-      res.status(404).end();
-      return;
-    }
-    await session.transport.handlePostMessage(req, res, req.body);
-  });
-
-  const httpServer = await new Promise<NodeHttpServer>((resolve, reject) => {
-    const srv = app.listen(port, '127.0.0.1', () => resolve(srv));
-    srv.once('error', reject);
-  });
-  const boundPort = (httpServer.address() as AddressInfo).port;
-
-  return {
-    id: instanceId,
-    port: boundPort,
-    url: `http://127.0.0.1:${boundPort}/sse`,
-    store,
-    async close() {
-      await Promise.allSettled(
-        Array.from(sessions.values()).map((s) =>
-          Promise.allSettled([s.transport.close(), s.server.close()])
-        )
-      );
-      sessions.clear();
-      await new Promise<void>((resolve) => {
-        httpServer.close(() => resolve());
-        httpServer.closeAllConnections?.();
-      });
-    }
-  };
-}
-
 function getFirstText(result: Awaited<ReturnType<Client['callTool']>>): string {
   const content = (result as { content?: Array<{ type: string; text?: string }> })
     .content;
   return content?.[0]?.text ?? '';
 }
 
+async function allocateFreePort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const app = createMcpExpressApp({ host: '127.0.0.1' });
+    const srv = app.listen(0, '127.0.0.1', () => {
+      const p = (srv.address() as AddressInfo).port;
+      srv.close(() => resolve(p));
+    });
+    srv.once('error', reject);
+  });
+}
+
 describe('mcp-route-proxy end-to-end', () => {
-  const cleanups: Array<() => Promise<void>> = [];
+  const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
     while (cleanups.length > 0) {
       const fn = cleanups.pop();
       if (fn) {
-        await fn().catch(() => {});
+        await Promise.resolve(fn()).catch(() => {});
       }
     }
   });
 
-  it('routes between Streamable HTTP and Legacy SSE downstreams over both upstream transports without interference', async () => {
+  it('routes between multiple Streamable HTTP downstreams without interference', async () => {
     const alpha = await startMockStreamableDownstream('alpha');
     cleanups.push(() => alpha.close());
 
-    const beta = await startMockSseDownstream('beta');
+    const beta = await startMockStreamableDownstream('beta');
     cleanups.push(() => beta.close());
 
     const config: ProxyConfig = {
       host: '127.0.0.1',
       port: 0,
       mcpPath: '/mcp',
-      ssePath: '/sse',
-      messagesPath: '/messages',
-      enableSse: true,
       stateless: false,
       routeParamName: 'mcp_instance_id',
       routeParamDescription: 'Target MCP instance ID',
       timeoutMs: 10_000,
       eagerConnect: false,
       targets: [
-        {
-          id: 'alpha',
-          transportType: 'http',
-          url: alpha.url,
-          httpTransport: 'auto'
-        },
-        {
-          id: 'beta',
-          transportType: 'http',
-          url: beta.url,
-          httpTransport: 'auto'
-        }
+        { id: 'alpha', transportType: 'http', url: alpha.url },
+        { id: 'beta', transportType: 'http', url: beta.url }
       ]
     };
 
@@ -349,93 +290,75 @@ describe('mcp-route-proxy end-to-end', () => {
       routeParam: 'mcp_instance_id',
       targets: ['alpha', 'beta'],
       streamableHttp: '/mcp',
-      sse: '/sse'
+      auth: { enabled: false }
     });
 
-    // Upstream 1: Streamable HTTP client
-    const streamClient = new Client({ name: 'test-streamable', version: '1.0.0' });
-    const streamTransport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl));
-    await streamClient.connect(streamTransport);
-    cleanups.push(() => streamClient.close());
+    const client = new Client({ name: 'test-streamable', version: '1.0.0' });
+    const transport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl));
+    await client.connect(transport);
+    cleanups.push(() => client.close());
 
-    // Upstream 2: Legacy SSE client
-    const sseClient = new Client({ name: 'test-sse', version: '1.0.0' });
-    const sseTransport = new SSEClientTransport(new URL(proxy.sseUrl!));
-    await sseClient.connect(sseTransport);
-    cleanups.push(() => sseClient.close());
-
-    // Verify tool discovery & injected schema on both transports
-    const listedStream = await streamClient.listTools();
-    const listedSse = await sseClient.listTools();
-    expect(listedStream.tools.map((t) => t.name)).toEqual([
-      'set_value',
-      'get_value',
-      'ping_instance'
-    ]);
-    expect(listedSse.tools.map((t) => t.name)).toEqual([
+    const listed = await client.listTools();
+    expect(listed.tools.map((t) => t.name)).toEqual([
       'set_value',
       'get_value',
       'ping_instance'
     ]);
 
-    const setTool = listedStream.tools[0]!;
+    const setTool = listed.tools[0]!;
     expect(setTool.inputSchema.required).toEqual(['id', 'value', 'mcp_instance_id']);
     expect(setTool.inputSchema.properties).toHaveProperty('id');
     expect(setTool.inputSchema.properties).toHaveProperty('mcp_instance_id');
     expect(setTool.inputSchema.properties?.mcp_instance_id).not.toHaveProperty('enum');
 
-    // Note: original tool already has `id` param and it is preserved cleanly without conflict!
-    const setAlpha = await streamClient.callTool({
+    const setAlpha = await client.callTool({
       name: 'set_value',
       arguments: { mcp_instance_id: 'alpha', id: 'color', value: 'red' }
     });
     expect(setAlpha.isError).toBeFalsy();
     expect(getFirstText(setAlpha)).toBe('alpha:set:color=red');
 
-    const setBeta = await streamClient.callTool({
+    const setBeta = await client.callTool({
       name: 'set_value',
       arguments: { mcp_instance_id: 'beta', id: 'color', value: 'blue' }
     });
     expect(setBeta.isError).toBeFalsy();
     expect(getFirstText(setBeta)).toBe('beta:set:color=blue');
 
-    // Cross-read from SSE upstream client to confirm isolation & dual-protocol state consistency
-    const getAlphaFromSse = await sseClient.callTool({
+    const getAlpha = await client.callTool({
       name: 'get_value',
       arguments: { mcp_instance_id: 'alpha', id: 'color' }
     });
-    expect(getFirstText(getAlphaFromSse)).toBe('alpha:get:color=red');
+    expect(getFirstText(getAlpha)).toBe('alpha:get:color=red');
 
-    const getBetaFromSse = await sseClient.callTool({
+    const getBeta = await client.callTool({
       name: 'get_value',
       arguments: { mcp_instance_id: 'beta', id: 'color' }
     });
-    expect(getFirstText(getBetaFromSse)).toBe('beta:get:color=blue');
+    expect(getFirstText(getBeta)).toBe('beta:get:color=blue');
 
-    // Zero-arg downstream tool still receives empty args after stripping mcp_instance_id
-    const pingBeta = await sseClient.callTool({
+    const pingBeta = await client.callTool({
       name: 'ping_instance',
       arguments: { mcp_instance_id: 'beta' }
     });
     expect(pingBeta.isError).toBeFalsy();
     expect(getFirstText(pingBeta)).toBe('pong:beta');
 
-    // Error handling: unknown instance id and missing parameter
-    const unknownRes = await streamClient.callTool({
+    const unknownRes = await client.callTool({
       name: 'ping_instance',
       arguments: { mcp_instance_id: 'missing' }
     });
     expect(unknownRes.isError).toBe(true);
     expect(getFirstText(unknownRes)).toContain('alpha, beta');
 
-    const missingRes = await streamClient.callTool({
+    const missingRes = await client.callTool({
       name: 'ping_instance',
       arguments: {}
     });
     expect(missingRes.isError).toBe(true);
   });
 
-  it('supports stateless Streamable HTTP mode and recovers cleanly when downstream restarts', async () => {
+  it('supports stateless Streamable HTTP mode, downstream restart recovery, and JSON-RPC HTTP error responses', async () => {
     let alpha = await startMockStreamableDownstream('alpha');
     const alphaPort = alpha.port;
 
@@ -443,39 +366,18 @@ describe('mcp-route-proxy end-to-end', () => {
       host: '127.0.0.1',
       port: 0,
       mcpPath: '/mcp',
-      ssePath: '/sse',
-      messagesPath: '/messages',
-      enableSse: false,
       stateless: true,
       routeParamName: 'mcp_instance_id',
       routeParamDescription: 'Target instance ID',
       timeoutMs: 10_000,
       eagerConnect: true,
-      targets: [
-        {
-          id: 'alpha',
-          transportType: 'http',
-          url: alpha.url,
-          httpTransport: 'streamable-http'
-        }
-      ]
+      targets: [{ id: 'alpha', transportType: 'http', url: alpha.url }]
     };
 
     const router = new TargetRouter(config, silentLogger);
     await router.initialize();
     const proxy = await startProxyHttpServer(config, router, silentLogger);
     cleanups.push(() => proxy.close());
-
-    expect(proxy.healthUrl).toBe(`http://127.0.0.1:${proxy.port}/health`);
-    const healthRes = await fetch(proxy.healthUrl);
-    expect(healthRes.status).toBe(200);
-    await expect(healthRes.json()).resolves.toEqual({
-      status: 'ok',
-      routeParam: 'mcp_instance_id',
-      targets: ['alpha'],
-      streamableHttp: '/mcp',
-      sse: null
-    });
 
     const client = new Client({ name: 'test-stateless', version: '1.0.0' });
     const transport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl));
@@ -499,41 +401,363 @@ describe('mcp-route-proxy end-to-end', () => {
     });
     expect(afterRestart.isError).toBeFalsy();
     expect(getFirstText(afterRestart)).toBe('pong:alpha');
+
+    // Malformed JSON returns JSON-RPC error instead of HTML
+    const badJsonRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream'
+      },
+      body: '{invalid-json'
+    });
+    expect(badJsonRes.status).toBe(400);
+    expect(badJsonRes.headers.get('content-type')).toContain('application/json');
+    const badJsonBody = (await badJsonRes.json()) as { error?: { code?: number } };
+    expect(badJsonBody.error?.code).toBe(-32700);
+
+    // Unsupported Content-Type returns 415 JSON-RPC error
+    const badCtRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/plain',
+        accept: 'application/json, text/event-stream'
+      },
+      body: 'hello'
+    });
+    expect(badCtRes.status).toBe(415);
+
+    // Unsupported HTTP method returns 405 with Allow header
+    const putRes = await fetch(proxy.mcpUrl, { method: 'PUT' });
+    expect(putRes.status).toBe(405);
+    expect(putRes.headers.get('allow')).toBe('GET, POST, DELETE');
   });
 
-  it('runs the compiled CLI binary and serves real MCP requests', async () => {
+  it('enforces self-issued OAuth 2.0 client_credentials auth with MCP SDK discovery and token validation', async () => {
+    const alpha = await startMockStreamableDownstream('alpha');
+    cleanups.push(() => alpha.close());
+    const beta = await startMockStreamableDownstream('beta');
+    cleanups.push(() => beta.close());
+
+    const signingSecret = 'test-signing-secret-must-be-long-enough-1234';
+    const config: ProxyConfig = {
+      host: '127.0.0.1',
+      port: 0,
+      mcpPath: '/mcp',
+      stateless: false,
+      routeParamName: 'mcp_instance_id',
+      routeParamDescription: 'Target instance ID',
+      timeoutMs: 10_000,
+      eagerConnect: false,
+      targets: [
+        { id: 'alpha', transportType: 'http', url: alpha.url },
+        { id: 'beta', transportType: 'http', url: beta.url }
+      ],
+      auth: {
+        tokenPath: '/oauth/token',
+        tokenTtlSeconds: 600,
+        signingSecret,
+        requiredScopes: ['mcp:tools'],
+        clients: [
+          {
+            clientId: 'full-agent',
+            clientSecret: 'super-secret:with-colon',
+            scopes: ['mcp:tools', 'mcp:admin']
+          },
+          {
+            clientId: 'limited-agent',
+            clientSecret: 'limited-secret',
+            scopes: ['mcp:read']
+          }
+        ]
+      }
+    };
+
+    const router = new TargetRouter(config, silentLogger);
+    await router.initialize();
+    const proxy = await startProxyHttpServer(config, router, silentLogger);
+    cleanups.push(() => proxy.close());
+
+    const baseUrl = `http://127.0.0.1:${proxy.port}`;
+    expect(proxy.tokenUrl).toBe(`${baseUrl}/oauth/token`);
+
+    // 1. /health remains open and reports auth metadata
+    const healthRes = await fetch(proxy.healthUrl);
+    expect(healthRes.status).toBe(200);
+    await expect(healthRes.json()).resolves.toMatchObject({
+      status: 'ok',
+      streamableHttp: '/mcp',
+      auth: {
+        enabled: true,
+        grantType: 'client_credentials',
+        tokenEndpoint: '/oauth/token'
+      }
+    });
+
+    // 2. Unauthenticated MCP request returns 401 with WWW-Authenticate resource_metadata
+    const unauthRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' })
+    });
+    expect(unauthRes.status).toBe(401);
+    const wwwAuth = unauthRes.headers.get('www-authenticate') ?? '';
+    expect(wwwAuth).toContain('Bearer');
+    expect(wwwAuth).toContain(
+      `resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`
+    );
+
+    // 3. Discovery endpoints return valid RFC 9728 / RFC 8414 metadata
+    const prmRes = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`);
+    expect(prmRes.status).toBe(200);
+    await expect(prmRes.json()).resolves.toEqual({
+      resource: `${baseUrl}/mcp`,
+      authorization_servers: [baseUrl],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['mcp:tools', 'mcp:admin', 'mcp:read']
+    });
+
+    const asMetaRes = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
+    expect(asMetaRes.status).toBe(200);
+    await expect(asMetaRes.json()).resolves.toMatchObject({
+      issuer: baseUrl,
+      token_endpoint: `${baseUrl}/oauth/token`,
+      grant_types_supported: ['client_credentials'],
+      token_endpoint_auth_methods_supported: [
+        'client_secret_basic',
+        'client_secret_post'
+      ]
+    });
+
+    // 4. Official MCP SDK ClientCredentialsProvider connects seamlessly via automatic discovery!
+    const authProvider = new ClientCredentialsProvider({
+      clientId: 'full-agent',
+      clientSecret: 'super-secret:with-colon',
+      expectedIssuer: baseUrl
+    });
+    const sdkClient = new Client({ name: 'oauth-sdk-client', version: '1.0.0' });
+    const sdkTransport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl), {
+      authProvider
+    });
+    await sdkClient.connect(sdkTransport);
+    cleanups.push(() => sdkClient.close());
+
+    const listed = await sdkClient.listTools();
+    expect(listed.tools.map((t) => t.name)).toEqual([
+      'set_value',
+      'get_value',
+      'ping_instance'
+    ]);
+
+    const callRes = await sdkClient.callTool({
+      name: 'ping_instance',
+      arguments: { mcp_instance_id: 'beta' }
+    });
+    expect(callRes.isError).toBeFalsy();
+    expect(getFirstText(callRes)).toBe('pong:beta');
+
+    // 5. client_secret_post token issuance works too
+    const postTokenRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: 'full-agent',
+        client_secret: 'super-secret:with-colon'
+      })
+    });
+    expect(postTokenRes.status).toBe(200);
+    const postTokenJson = (await postTokenRes.json()) as {
+      access_token: string;
+      token_type: string;
+      expires_in: number;
+      scope?: string;
+    };
+    expect(postTokenJson.token_type).toBe('Bearer');
+    expect(postTokenJson.expires_in).toBe(600);
+    expect(postTokenJson.scope).toBe('mcp:tools mcp:admin');
+
+    // Direct transport using Bearer header works as well
+    const rawBearerClient = new Client({ name: 'bearer-client', version: '1.0.0' });
+    const rawBearerTransport = new StreamableHTTPClientTransport(
+      new URL(proxy.mcpUrl),
+      {
+        requestInit: {
+          headers: {
+            Authorization: `Bearer ${postTokenJson.access_token}`
+          }
+        }
+      }
+    );
+    await rawBearerClient.connect(rawBearerTransport);
+    cleanups.push(() => rawBearerClient.close());
+
+    const rawCall = await rawBearerClient.callTool({
+      name: 'ping_instance',
+      arguments: { mcp_instance_id: 'alpha' }
+    });
+    expect(getFirstText(rawCall)).toBe('pong:alpha');
+
+    // 6. Negative auth checks
+    // Wrong secret -> 401 invalid_client
+    const wrongSecretRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${Buffer.from('full-agent:wrong').toString('base64')}`,
+        'content-type': 'application/x-www-form-urlencoded'
+      },
+      body: 'grant_type=client_credentials'
+    });
+    expect(wrongSecretRes.status).toBe(401);
+    await expect(wrongSecretRes.json()).resolves.toMatchObject({
+      error: 'invalid_client'
+    });
+
+    // Unsupported grant_type -> 400 unsupported_grant_type
+    const badGrantRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${Buffer.from('full-agent:super-secret:with-colon').toString('base64')}`,
+        'content-type': 'application/x-www-form-urlencoded'
+      },
+      body: 'grant_type=authorization_code'
+    });
+    expect(badGrantRes.status).toBe(400);
+    await expect(badGrantRes.json()).resolves.toMatchObject({
+      error: 'unsupported_grant_type'
+    });
+
+    // Disallowed scope -> 400 invalid_scope
+    const badScopeRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: 'limited-agent',
+        client_secret: 'limited-secret',
+        scope: 'mcp:tools'
+      })
+    });
+    expect(badScopeRes.status).toBe(400);
+    await expect(badScopeRes.json()).resolves.toMatchObject({
+      error: 'invalid_scope'
+    });
+
+    // Valid token for limited-agent (only mcp:read) -> 403 insufficient_scope at /mcp
+    const limitedTokenRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: 'limited-agent',
+        client_secret: 'limited-secret'
+      })
+    });
+    expect(limitedTokenRes.status).toBe(200);
+    const { access_token: limitedToken } = (await limitedTokenRes.json()) as {
+      access_token: string;
+    };
+    const insufficientRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${limitedToken}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize' })
+    });
+    expect(insufficientRes.status).toBe(403);
+
+    // Tampered token -> 401
+    const tamperedToken = `${postTokenJson.access_token.slice(0, -4)}AAAA`;
+    const tamperedRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${tamperedToken}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'initialize' })
+    });
+    expect(tamperedRes.status).toBe(401);
+
+    // Expired JWT -> 401
+    const expHeader = Buffer.from(
+      JSON.stringify({ alg: 'HS256', typ: 'JWT' })
+    ).toString('base64url');
+    const expPayload = Buffer.from(
+      JSON.stringify({
+        iss: baseUrl,
+        sub: 'full-agent',
+        client_id: 'full-agent',
+        scope: 'mcp:tools',
+        iat: 1000,
+        exp: 1001
+      })
+    ).toString('base64url');
+    const expSig = createHmac('sha256', Buffer.from(signingSecret, 'utf8'))
+      .update(`${expHeader}.${expPayload}`)
+      .digest('base64url');
+    const expiredRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${expHeader}.${expPayload}.${expSig}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'initialize' })
+    });
+    expect(expiredRes.status).toBe(401);
+
+    // GET /oauth/authorize returns clear 400 unsupported_response_type
+    const authzRes = await fetch(`${baseUrl}/oauth/authorize`);
+    expect(authzRes.status).toBe(400);
+    await expect(authzRes.json()).resolves.toMatchObject({
+      error: 'unsupported_response_type'
+    });
+  });
+
+  it('runs the compiled CLI binary via --config JSON file with OAuth enabled and serves real MCP requests', async () => {
     const alpha = await startMockStreamableDownstream('svc_a');
     cleanups.push(() => alpha.close());
-    const beta = await startMockSseDownstream('svc_b');
+    const beta = await startMockStreamableDownstream('svc_b');
     cleanups.push(() => beta.close());
 
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
     const cliPath = path.resolve(currentDir, '../dist/cli.js');
-    // Pick a free port by probing an ephemeral server first
-    const probe = await new Promise<number>((resolve, reject) => {
-      const app = createMcpExpressApp({ host: '127.0.0.1' });
-      const srv = app.listen(0, '127.0.0.1', () => {
-        const p = (srv.address() as AddressInfo).port;
-        srv.close(() => resolve(p));
-      });
-      srv.once('error', reject);
-    });
+    const probe = await allocateFreePort();
 
-    const child = spawn(
-      process.execPath,
-      [
-        cliPath,
-        '--port',
-        String(probe),
-        '--param',
-        'target_id',
-        '-t',
-        `svc_a=${alpha.url}`,
-        '-t',
-        `svc_b=${beta.url}`
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'mcp-route-proxy-cli-e2e-'));
+    cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
+    const configPath = path.join(tempDir, 'proxy.config.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        host: '127.0.0.1',
+        port: probe,
+        mcpPath: '/mcp',
+        stateless: false,
+        routeParamName: 'target_id',
+        targets: [
+          { id: 'svc_a', url: alpha.url },
+          { id: 'svc_b', url: beta.url }
+        ],
+        auth: {
+          enabled: true,
+          tokenPath: '/oauth/token',
+          tokenTtlSeconds: 1800,
+          signingSecret: 'cli-e2e-signing-secret-12345678',
+          clients: [
+            {
+              clientId: 'cli-agent',
+              clientSecret: 'cli-agent-secret'
+            }
+          ]
+        }
+      }),
+      'utf8'
     );
+
+    const child = spawn(process.execPath, [cliPath, '-c', configPath], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
 
     cleanups.push(
       () =>
@@ -570,27 +794,31 @@ describe('mcp-route-proxy end-to-end', () => {
       });
     });
 
-    expect(cliStdout).toContain(`Streamable HTTP endpoint: http://127.0.0.1:${probe}/mcp`);
-    expect(cliStdout).toContain(`Legacy SSE endpoint: http://127.0.0.1:${probe}/sse`);
-    expect(cliStdout).toContain(`Health check endpoint: http://127.0.0.1:${probe}/health`);
+    const baseUrl = `http://127.0.0.1:${probe}`;
+    expect(cliStdout).toContain(`Streamable HTTP endpoint: ${baseUrl}/mcp`);
+    expect(cliStdout).toContain(
+      `OAuth 2.0 client_credentials token endpoint: ${baseUrl}/oauth/token`
+    );
+    expect(cliStdout).toContain(`Health check endpoint: ${baseUrl}/health`);
+    expect(cliStdout).not.toContain('Legacy SSE');
 
-    const healthRes = await fetch(`http://127.0.0.1:${probe}/health`);
+    const healthRes = await fetch(`${baseUrl}/health`);
     expect(healthRes.status).toBe(200);
-    const healthJson = (await healthRes.json()) as {
-      status: string;
-      routeParam: string;
-      targets: string[];
-    };
-    expect(healthJson).toMatchObject({
+    await expect(healthRes.json()).resolves.toMatchObject({
       status: 'ok',
       routeParam: 'target_id',
-      targets: ['svc_a', 'svc_b']
+      targets: ['svc_a', 'svc_b'],
+      auth: { enabled: true }
     });
 
-    const client = new Client({ name: 'cli-e2e', version: '1.0.0' });
-    const transport = new StreamableHTTPClientTransport(
-      new URL(`http://127.0.0.1:${probe}/mcp`)
-    );
+    const client = new Client({ name: 'cli-oauth-e2e', version: '1.0.0' });
+    const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+      authProvider: new ClientCredentialsProvider({
+        clientId: 'cli-agent',
+        clientSecret: 'cli-agent-secret',
+        expectedIssuer: baseUrl
+      })
+    });
     await client.connect(transport);
     cleanups.push(() => client.close());
 
@@ -606,91 +834,6 @@ describe('mcp-route-proxy end-to-end', () => {
     expect(getFirstText(resB)).toBe('pong:svc_b');
   });
 
-  it('recovers when a Legacy SSE downstream restarts and returns JSON-RPC errors on malformed HTTP requests', async () => {
-    let beta = await startMockSseDownstream('beta');
-    const betaPort = beta.port;
-
-    const config: ProxyConfig = {
-      host: '127.0.0.1',
-      port: 0,
-      mcpPath: '/mcp',
-      ssePath: '/sse',
-      messagesPath: '/messages',
-      enableSse: true,
-      stateless: false,
-      routeParamName: 'mcp_instance_id',
-      routeParamDescription: 'Target instance ID',
-      timeoutMs: 5_000,
-      eagerConnect: true,
-      targets: [
-        {
-          id: 'beta',
-          transportType: 'http',
-          url: beta.url,
-          httpTransport: 'auto'
-        }
-      ]
-    };
-
-    const router = new TargetRouter(config, silentLogger);
-    await router.initialize();
-    const proxy = await startProxyHttpServer(config, router, silentLogger);
-    cleanups.push(() => proxy.close());
-
-    const client = new Client({ name: 'test-sse-recovery', version: '1.0.0' });
-    const transport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl));
-    await client.connect(transport);
-    cleanups.push(() => client.close());
-
-    const beforeRestart = await client.callTool({
-      name: 'ping_instance',
-      arguments: { mcp_instance_id: 'beta' }
-    });
-    expect(getFirstText(beforeRestart)).toBe('pong:beta');
-
-    // Restart legacy SSE downstream on the same port
-    await beta.close();
-    beta = await startMockSseDownstream('beta', betaPort);
-    cleanups.push(() => beta.close());
-
-    const afterRestart = await client.callTool({
-      name: 'ping_instance',
-      arguments: { mcp_instance_id: 'beta' }
-    });
-    expect(afterRestart.isError).toBeFalsy();
-    expect(getFirstText(afterRestart)).toBe('pong:beta');
-
-    // Malformed JSON returns JSON-RPC error instead of HTML
-    const badJsonRes = await fetch(proxy.mcpUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream'
-      },
-      body: '{invalid-json'
-    });
-    expect(badJsonRes.status).toBe(400);
-    expect(badJsonRes.headers.get('content-type')).toContain('application/json');
-    const badJsonBody = (await badJsonRes.json()) as { error?: { code?: number } };
-    expect(badJsonBody.error?.code).toBe(-32700);
-
-    // Unsupported Content-Type returns 415 JSON-RPC error
-    const badCtRes = await fetch(proxy.mcpUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'text/plain',
-        accept: 'application/json, text/event-stream'
-      },
-      body: 'hello'
-    });
-    expect(badCtRes.status).toBe(415);
-
-    // Unsupported HTTP method returns 405 with Allow header
-    const putRes = await fetch(proxy.mcpUrl, { method: 'PUT' });
-    expect(putRes.status).toBe(405);
-    expect(putRes.headers.get('allow')).toBe('GET, POST, DELETE');
-  });
-
   it('rejects downstream tools that collide with the injected routing parameter', async () => {
     const conflictTarget = await startMockStreamableDownstream('conflict');
     cleanups.push(() => conflictTarget.close());
@@ -699,22 +842,12 @@ describe('mcp-route-proxy end-to-end', () => {
       host: '127.0.0.1',
       port: 0,
       mcpPath: '/mcp',
-      ssePath: '/sse',
-      messagesPath: '/messages',
-      enableSse: false,
       stateless: true,
-      routeParamName: 'id', // Collides with set_value/get_value `id` parameter!
+      routeParamName: 'id',
       routeParamDescription: 'Target ID',
       timeoutMs: 5_000,
       eagerConnect: false,
-      targets: [
-        {
-          id: 'conflict',
-          transportType: 'http',
-          url: conflictTarget.url,
-          httpTransport: 'streamable-http'
-        }
-      ]
+      targets: [{ id: 'conflict', transportType: 'http', url: conflictTarget.url }]
     };
 
     const router = new TargetRouter(config, silentLogger);

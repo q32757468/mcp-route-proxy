@@ -1,18 +1,31 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 
-export type HttpTransportPreference = 'auto' | 'streamable-http' | 'sse';
-
 export interface HttpDownstreamTargetConfig {
   id: string;
   transportType: 'http';
   url: string;
-  httpTransport: HttpTransportPreference;
 }
 
 /**
  * Union kept extensible so future transports (e.g. stdio) can be added cleanly.
  */
 export type DownstreamTargetConfig = HttpDownstreamTargetConfig;
+
+export interface OAuthClientConfig {
+  clientId: string;
+  clientSecret: string;
+  description?: string;
+  scopes?: string[];
+}
+
+export interface OAuthAuthConfig {
+  tokenPath: string;
+  tokenTtlSeconds: number;
+  issuer?: string;
+  signingSecret?: string;
+  requiredScopes?: string[];
+  clients: OAuthClientConfig[];
+}
 
 export interface DownstreamClient {
   readonly id: string;
@@ -30,9 +43,6 @@ export interface ProxyConfig {
   host: string;
   port: number;
   mcpPath: string;
-  ssePath: string;
-  messagesPath: string;
-  enableSse: boolean;
   stateless: boolean;
   routeParamName: string;
   routeParamDescription: string;
@@ -40,6 +50,7 @@ export interface ProxyConfig {
   timeoutMs: number;
   eagerConnect: boolean;
   targets: DownstreamTargetConfig[];
+  auth?: OAuthAuthConfig;
 }
 
 export interface Logger {

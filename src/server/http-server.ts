@@ -3,12 +3,13 @@ import type { Server as NodeHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { NextFunction, Request, Response } from 'express';
+import { HEALTH_PATH } from '../config-schema.js';
 import type { TargetRouter } from '../router.js';
 import type { Logger, ProxyConfig } from '../types.js';
+import { createSelfIssuedOAuthController } from './auth.js';
 import { createProxyMcpServer } from './proxy-server.js';
 
 interface StreamableSession {
@@ -17,20 +18,12 @@ interface StreamableSession {
   closing: boolean;
 }
 
-interface SseSession {
-  server: Server;
-  transport: SSEServerTransport;
-  closing: boolean;
-}
-
-const HEALTH_PATH = '/health';
-
 export interface RunningProxyServer {
   host: string;
   port: number;
   mcpUrl: string;
-  sseUrl?: string;
   healthUrl: string;
+  tokenUrl?: string;
   httpServer: NodeHttpServer;
   close(): Promise<void>;
 }
@@ -97,8 +90,8 @@ export async function startProxyHttpServer(
   });
 
   const streamableSessions = new Map<string, StreamableSession>();
-  const sseSessions = new Map<string, SseSession>();
   let closed = false;
+  let fallbackOrigin = `http://${formatHostForUrl(config.host)}:${config.port}`;
 
   app.get(HEALTH_PATH, (_req: Request, res: Response) => {
     res.json({
@@ -106,9 +99,23 @@ export async function startProxyHttpServer(
       routeParam: config.routeParamName,
       targets: router.targetIds,
       streamableHttp: config.mcpPath,
-      sse: config.enableSse ? config.ssePath : null
+      auth: config.auth
+        ? {
+            enabled: true,
+            grantType: 'client_credentials',
+            tokenEndpoint: config.auth.tokenPath
+          }
+        : {
+            enabled: false
+          }
     });
   });
+
+  if (config.auth) {
+    const oauth = createSelfIssuedOAuthController(config.auth, () => fallbackOrigin);
+    oauth.installMetadataAndTokenRoutes(app, config.mcpPath);
+    app.all(config.mcpPath, oauth.createMcpAuthMiddleware(config.mcpPath));
+  }
 
   // Streamable HTTP endpoint (stateful by default, stateless when --stateless is set)
   app.post(config.mcpPath, async (req: Request, res: Response) => {
@@ -283,79 +290,6 @@ export async function startProxyHttpServer(
     sendJsonRpcError(res, 405, -32000, 'Method not allowed.');
   });
 
-  // Legacy SSE endpoints (for older MCP clients)
-  if (config.enableSse) {
-    app.get(config.ssePath, async (_req: Request, res: Response) => {
-      if (closed) {
-        res.status(503).send('Server is shutting down');
-        return;
-      }
-
-      const transport = new SSEServerTransport(config.messagesPath, res);
-      const server = createProxyMcpServer(router);
-      const session: SseSession = { server, transport, closing: false };
-      const sessionId = transport.sessionId;
-
-      const cleanupSession = () => {
-        sseSessions.delete(sessionId);
-        if (!session.closing) {
-          session.closing = true;
-          void server.close().catch(() => {});
-        }
-      };
-
-      // Register before connect() because connect() immediately sends the endpoint event.
-      sseSessions.set(sessionId, session);
-      transport.onclose = cleanupSession;
-      res.on('close', cleanupSession);
-
-      try {
-        await server.connect(transport);
-        if (closed) {
-          session.closing = true;
-          sseSessions.delete(sessionId);
-          await Promise.allSettled([transport.close(), server.close()]);
-        }
-      } catch (error) {
-        session.closing = true;
-        sseSessions.delete(sessionId);
-        await Promise.allSettled([transport.close(), server.close()]);
-        logger.error(
-          `SSE GET error: ${error instanceof Error ? error.message : String(error)}`
-        );
-        if (!res.headersSent) {
-          res.status(500).send('Failed to establish SSE connection');
-        }
-      }
-    });
-
-    app.post(config.messagesPath, async (req: Request, res: Response) => {
-      const sessionId =
-        typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
-      if (!sessionId) {
-        res.status(400).send('Missing sessionId query parameter');
-        return;
-      }
-
-      const session = sseSessions.get(sessionId);
-      if (!session) {
-        res.status(404).send(`No active SSE session found for sessionId: ${sessionId}`);
-        return;
-      }
-
-      try {
-        await session.transport.handlePostMessage(req, res, req.body);
-      } catch (error) {
-        logger.error(
-          `SSE POST error: ${error instanceof Error ? error.message : String(error)}`
-        );
-        if (!res.headersSent) {
-          res.status(500).send('Failed to handle SSE message');
-        }
-      }
-    });
-  }
-
   // Return structured JSON-RPC errors instead of Express default HTML on body-parser failures.
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) {
@@ -384,18 +318,18 @@ export async function startProxyHttpServer(
   const address = httpServer.address() as AddressInfo;
   const boundPort = address.port;
   const urlHost = formatHostForUrl(config.host);
-  const mcpUrl = `http://${urlHost}:${boundPort}${config.mcpPath}`;
-  const sseUrl = config.enableSse
-    ? `http://${urlHost}:${boundPort}${config.ssePath}`
-    : undefined;
-  const healthUrl = `http://${urlHost}:${boundPort}${HEALTH_PATH}`;
+  fallbackOrigin = `http://${urlHost}:${boundPort}`;
+
+  const mcpUrl = `${fallbackOrigin}${config.mcpPath}`;
+  const healthUrl = `${fallbackOrigin}${HEALTH_PATH}`;
+  const tokenUrl = config.auth ? `${fallbackOrigin}${config.auth.tokenPath}` : undefined;
 
   return {
     host: config.host,
     port: boundPort,
     mcpUrl,
-    sseUrl,
     healthUrl,
+    ...(tokenUrl ? { tokenUrl } : {}),
     httpServer,
     async close(): Promise<void> {
       if (closed) {
@@ -411,13 +345,7 @@ export async function startProxyHttpServer(
       );
       streamableSessions.clear();
 
-      const sseCloses = Array.from(sseSessions.values()).map(async (session) => {
-        session.closing = true;
-        await Promise.allSettled([session.transport.close(), session.server.close()]);
-      });
-      sseSessions.clear();
-
-      await Promise.allSettled([...streamableCloses, ...sseCloses]);
+      await Promise.allSettled(streamableCloses);
 
       await new Promise<void>((resolve, reject) => {
         httpServer.close((err) => {

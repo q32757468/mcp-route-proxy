@@ -9,7 +9,9 @@
     "mcp-route-proxy": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "mcp-route-proxy.schema.json",
+    "mcp-route-proxy.example.json"
   ],
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",

@@ -1,0 +1,45 @@
+{
+  "$schema": "./mcp-route-proxy.schema.json",
+  "host": "127.0.0.1",
+  "port": 3100,
+  "mcpPath": "/mcp",
+  "stateless": false,
+  "routeParamName": "mcp_instance_id",
+  "routeParamDescription": "Target MCP instance ID specified in the current task context for routing.",
+  "allowedHosts": [
+    "127.0.0.1",
+    "localhost"
+  ],
+  "timeoutMs": 30000,
+  "eagerConnect": false,
+  "targets": [
+    {
+      "id": "prod",
+      "url": "http://127.0.0.1:4001/mcp"
+    },
+    {
+      "id": "staging",
+      "url": "http://127.0.0.1:4002/mcp"
+    }
+  ],
+  "auth": {
+    "enabled": true,
+    "tokenPath": "/oauth/token",
+    "tokenTtlSeconds": 3600,
+    "issuer": "http://127.0.0.1:3100",
+    "signingSecret": "replace-with-random-secret-at-least-16-chars",
+    "requiredScopes": [
+      "mcp:tools"
+    ],
+    "clients": [
+      {
+        "clientId": "orchestrator-agent",
+        "clientSecret": "replace-with-strong-client-secret",
+        "description": "Primary MCP orchestrator client",
+        "scopes": [
+          "mcp:tools"
+        ]
+      }
+    ]
+  }
+}

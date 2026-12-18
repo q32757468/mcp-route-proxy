@@ -1,5 +1,4 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import {
   StreamableHTTPClientTransport,
   StreamableHTTPError
@@ -18,30 +17,6 @@ const CLIENT_INFO = {
   name: 'mcp-route-proxy-client',
   version: '0.1.0'
 };
-
-function shouldSkipSseFallback(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  if (error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
-    return true;
-  }
-  if (error instanceof AggregateError && error.errors.some(shouldSkipSseFallback)) {
-    return true;
-  }
-  const code = (error as { code?: unknown }).code;
-  if (
-    typeof code === 'string' &&
-    ['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT'].includes(code)
-  ) {
-    return true;
-  }
-  const cause = (error as { cause?: unknown }).cause;
-  if (cause && cause !== error) {
-    return shouldSkipSseFallback(cause);
-  }
-  return error.name === 'AbortError' || error.name === 'TimeoutError';
-}
 
 function normalizeCallToolResult(
   raw: Awaited<ReturnType<Client['callTool']>>
@@ -69,7 +44,6 @@ class HttpDownstreamClientImpl implements DownstreamClient {
 
   constructor(
     id: string,
-    mode: 'streamable-http' | 'sse',
     client: Client,
     transport: Transport
   ) {
@@ -85,12 +59,8 @@ class HttpDownstreamClientImpl implements DownstreamClient {
 
     const prevOnError = this.client.onerror;
     this.client.onerror = (error) => {
-      if (
-        (mode === 'sse' && error instanceof SseError) ||
-        (error instanceof StreamableHTTPError && error.code === 404)
-      ) {
-        // Close stale client immediately so EventSource/SSE reconnect timers stop
-        // and the router establishes a clean initialized session on next call.
+      if (error instanceof StreamableHTTPError && error.code === 404) {
+        // Close stale client immediately so the router establishes a clean session on next call.
         void this.close();
       }
       prevOnError?.(error);
@@ -139,17 +109,13 @@ class HttpDownstreamClientImpl implements DownstreamClient {
   }
 }
 
-async function connectWithTransport(
+export async function connectHttpDownstream(
   target: HttpDownstreamTargetConfig,
-  mode: 'streamable-http' | 'sse',
   timeoutMs: number
 ): Promise<DownstreamClient> {
   const client = new Client(CLIENT_INFO);
   const url = new URL(target.url);
-  const transport: Transport =
-    mode === 'streamable-http'
-      ? new StreamableHTTPClientTransport(url)
-      : new SSEClientTransport(url);
+  const transport = new StreamableHTTPClientTransport(url);
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const connectPromise = client.connect(transport, { timeout: timeoutMs });
@@ -161,7 +127,7 @@ async function connectWithTransport(
       reject(
         new McpError(
           ErrorCode.RequestTimeout,
-          `Connection to "${target.id}" (${mode}) timed out after ${timeoutMs}ms`
+          `Connection to "${target.id}" timed out after ${timeoutMs}ms`
         )
       );
     }, timeoutMs);
@@ -169,7 +135,7 @@ async function connectWithTransport(
 
   try {
     await Promise.race([connectPromise, timeoutPromise]);
-    return new HttpDownstreamClientImpl(target.id, mode, client, transport);
+    return new HttpDownstreamClientImpl(target.id, client, transport);
   } catch (error) {
     await Promise.allSettled([client.close(), transport.close()]);
     throw error;
@@ -177,30 +143,5 @@ async function connectWithTransport(
     if (timer !== undefined) {
       clearTimeout(timer);
     }
-  }
-}
-
-export async function connectHttpDownstream(
-  target: HttpDownstreamTargetConfig,
-  timeoutMs: number
-): Promise<DownstreamClient> {
-  if (target.httpTransport === 'streamable-http') {
-    return connectWithTransport(target, 'streamable-http', timeoutMs);
-  }
-  if (target.httpTransport === 'sse') {
-    return connectWithTransport(target, 'sse', timeoutMs);
-  }
-
-  try {
-    return await connectWithTransport(target, 'streamable-http', timeoutMs);
-  } catch (error) {
-    if (shouldSkipSseFallback(error)) {
-      throw error;
-    }
-    // Fall back to legacy SSE when Streamable HTTP endpoint is rejected or unsupported.
-    if (error instanceof StreamableHTTPError || error instanceof Error) {
-      return connectWithTransport(target, 'sse', timeoutMs);
-    }
-    throw error;
   }
 }
