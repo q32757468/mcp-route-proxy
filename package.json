@@ -1,6 +1,6 @@
 {
   "name": "mcp-route-proxy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Unified MCP multiplexer/proxy server that routes tool calls to homogeneous MCP instances via an injected routing parameter",
   "type": "module",
   "main": "./dist/index.js",
