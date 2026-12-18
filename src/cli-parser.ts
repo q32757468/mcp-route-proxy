@@ -1,8 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import type * as z from 'zod/v4';
 import {
+  CONFIG_SCHEMA_URL,
+  DEFAULT_CONFIG_FILENAME,
   DEFAULT_HOST,
   DEFAULT_MCP_PATH,
   DEFAULT_OAUTH_TOKEN_PATH,
@@ -11,9 +14,11 @@ import {
   DEFAULT_ROUTE_PARAM,
   DEFAULT_ROUTE_PARAM_DESCRIPTION,
   DEFAULT_TIMEOUT_MS,
+  DEFAULT_USER_CONFIG_DIRNAME,
   normalizeEndpointPath,
   normalizeTargetList,
   OAUTH_CLIENT_ID_REGEX,
+  OAuthClientFileSchema,
   ProxyConfigFileSchema,
   ROUTE_PARAM_REGEX,
   TARGET_ID_REGEX,
@@ -42,14 +47,23 @@ export {
 };
 
 export function getHelpText(): string {
-  return `Usage: mcp-route-proxy [options]
+  return `Usage: mcp-route-proxy [command] [options]
 
 Unified Streamable HTTP MCP proxy server that converges multiple homogeneous MCP instances
 behind one fixed MCP URL, routes tool calls via an injected required parameter, and supports
 optional self-issued OAuth 2.0 (client_credentials) authentication.
 
+Commands:
+  mcp-route-proxy [options]                    Start the MCP proxy server
+  mcp-route-proxy init-config [path] [--force] Generate a default JSON config file
+                                               (default: ./${DEFAULT_CONFIG_FILENAME})
+  mcp-route-proxy config path [-c <path>]      Print resolved config file path
+  mcp-route-proxy config show [options]        Print effective merged config (JSON, secrets redacted)
+  mcp-route-proxy config schema                Print full JSON Schema to stdout
+  mcp-route-proxy config validate [path]       Validate a JSON config file
+
 Options:
-  -c, --config <path>            Path to JSON config file (validated against mcp-route-proxy.schema.json)
+  -c, --config <path>            Path to JSON config file (overrides automatic discovery)
   -t, --target <id=url>          Downstream Streamable HTTP target mapping (repeatable; <id> has no spaces or "=")
       --targets <json>           JSON object ({"id":"url"}) or array ([{"id":"...","url":"..."}])
   -p, --port <number>            HTTP listen port (default: ${DEFAULT_PORT})
@@ -68,41 +82,116 @@ Options:
       --oauth-issuer <url>       Explicit OAuth issuer URL (defaults to incoming request origin)
       --oauth-signing-secret <s> HMAC-SHA256 secret (>= 16 chars) for signing JWT access tokens
       --oauth-scope <scope>      Required OAuth scope on incoming Bearer tokens (repeatable)
-      --no-auth                  Disable OAuth authentication even if enabled in --config
+      --no-auth                  Disable OAuth authentication even if enabled in config/env
+      --show-secrets             (config show only) Include unredacted secrets in output
   -h, --help                     Show help message
   -v, --version                  Show version
+
+Config Discovery & Precedence:
+  1. -c / --config <path>
+  2. MCP_ROUTE_PROXY_CONFIG environment variable
+  3. ./${DEFAULT_CONFIG_FILENAME} (current working directory)
+  4. ~/${DEFAULT_USER_CONFIG_DIRNAME}/${DEFAULT_CONFIG_FILENAME} (user home directory)
+  Overrides: defaults < config file < MCP_ROUTE_PROXY_* env vars < CLI options.
+  JSON Schema: ${CONFIG_SCHEMA_URL}
+
+Environment Variables (optional overrides):
+  MCP_ROUTE_PROXY_CONFIG, MCP_ROUTE_PROXY_HOST, MCP_ROUTE_PROXY_PORT,
+  MCP_ROUTE_PROXY_PATH, MCP_ROUTE_PROXY_STATELESS, MCP_ROUTE_PROXY_PARAM,
+  MCP_ROUTE_PROXY_PARAM_DESCRIPTION, MCP_ROUTE_PROXY_ALLOWED_HOSTS,
+  MCP_ROUTE_PROXY_TIMEOUT, MCP_ROUTE_PROXY_EAGER, MCP_ROUTE_PROXY_TARGETS,
+  MCP_ROUTE_PROXY_OAUTH_CLIENTS, MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH,
+  MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL, MCP_ROUTE_PROXY_OAUTH_ISSUER,
+  MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET, MCP_ROUTE_PROXY_OAUTH_SCOPES,
+  MCP_ROUTE_PROXY_NO_AUTH
 
 Endpoints (once listening):
   Streamable HTTP:               http://<host>:<port>${DEFAULT_MCP_PATH} (POST/GET/DELETE; override with --path)
   OAuth Token (when enabled):    POST http://<host>:<port>${DEFAULT_OAUTH_TOKEN_PATH} (grant_type=client_credentials)
   Health check:                  GET http://<host>:<port>/health
 
-Notes for Agents & Operators:
-  - Downstream targets must expose identical tool schemas over Streamable HTTP (http:// or https://).
-  - Tool definitions are fetched once from the first reachable target and cached (retried lazily if unavailable).
-  - Every tool gains required string parameter <routeParam> (no enum); invalid/missing values return available IDs.
-  - CLI options override values loaded from --config.
-  - Exits non-zero on invalid config/arguments or when --param collides with an existing tool parameter.
-
 Examples:
-  npx mcp-route-proxy -c ./mcp-route-proxy.config.json
-  npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp -t staging=http://127.0.0.1:4002/mcp
+  npx mcp-route-proxy init-config
+  npx mcp-route-proxy config schema
+  npx mcp-route-proxy config validate ./${DEFAULT_CONFIG_FILENAME}
+  npx mcp-route-proxy config show
   npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp --oauth-client agent:super-secret
-  npx mcp-route-proxy -H 0.0.0.0 --allowed-hosts localhost,host.docker.internal -t a=http://127.0.0.1:4001/mcp
 `;
 }
 
 export class CliArgumentError extends Error {
-  constructor(message: string) {
+  readonly showHelp: boolean;
+
+  constructor(message: string, options: { showHelp?: boolean } = {}) {
     super(message);
     this.name = 'CliArgumentError';
+    this.showHelp = options.showHelp ?? true;
   }
 }
+
+export type ConfigSource = 'cli' | 'env' | 'local' | 'user' | 'none';
 
 export type CliParseOutcome =
   | { kind: 'help' }
   | { kind: 'version' }
-  | { kind: 'run'; config: ProxyConfig };
+  | { kind: 'init-config'; targetPath: string; force: boolean }
+  | {
+      kind: 'config-path';
+      resolvedPath?: string;
+      source: ConfigSource;
+      searchedPaths: string[];
+    }
+  | {
+      kind: 'config-show';
+      resolvedPath?: string;
+      source: ConfigSource;
+      effectiveConfig: ProxyConfig;
+      showSecrets: boolean;
+    }
+  | { kind: 'config-schema' }
+  | { kind: 'config-validate'; filePath: string; config: ProxyConfig }
+  | {
+      kind: 'run';
+      config: ProxyConfig;
+      configPath?: string;
+      configSource: ConfigSource;
+    };
+
+export interface ParseCliOptions {
+  cwd?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface ResolvedConfigLocation {
+  resolvedPath?: string;
+  source: ConfigSource;
+  searchedPaths: string[];
+}
+
+const SERVER_PARSE_OPTIONS = {
+  config: { type: 'string', short: 'c' },
+  target: { type: 'string', short: 't', multiple: true },
+  targets: { type: 'string' },
+  port: { type: 'string', short: 'p' },
+  host: { type: 'string', short: 'H' },
+  path: { type: 'string' },
+  stateless: { type: 'boolean' },
+  param: { type: 'string' },
+  'param-description': { type: 'string' },
+  'allowed-hosts': { type: 'string' },
+  timeout: { type: 'string' },
+  eager: { type: 'boolean' },
+  'oauth-client': { type: 'string', multiple: true },
+  'oauth-token-path': { type: 'string' },
+  'oauth-token-ttl': { type: 'string' },
+  'oauth-issuer': { type: 'string' },
+  'oauth-signing-secret': { type: 'string' },
+  'oauth-scope': { type: 'string', multiple: true },
+  'no-auth': { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' }
+} as const;
 
 function formatZodIssues(issues: z.core.$ZodIssue[]): string {
   return issues
@@ -111,6 +200,74 @@ function formatZodIssues(issues: z.core.$ZodIssue[]): string {
       return `${pathStr}: ${issue.message}`;
     })
     .join('; ');
+}
+
+function expandHomePath(rawPath: string, homeDir: string): string {
+  if (rawPath === '~') {
+    return homeDir;
+  }
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return path.join(homeDir, rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function resolveUserPath(rawPath: string, cwd: string, homeDir: string): string {
+  return path.resolve(cwd, expandHomePath(rawPath.trim(), homeDir));
+}
+
+function resolveConfigLocation(params: {
+  cliConfigPath?: string;
+  cwd: string;
+  homeDir: string;
+  env: NodeJS.ProcessEnv;
+}): ResolvedConfigLocation {
+  const { cliConfigPath, cwd, homeDir, env } = params;
+
+  if (cliConfigPath !== undefined) {
+    const resolvedPath = resolveUserPath(cliConfigPath, cwd, homeDir);
+    return {
+      resolvedPath,
+      source: 'cli',
+      searchedPaths: [resolvedPath]
+    };
+  }
+
+  const envConfigPath = env.MCP_ROUTE_PROXY_CONFIG?.trim();
+  if (envConfigPath) {
+    const resolvedPath = resolveUserPath(envConfigPath, cwd, homeDir);
+    return {
+      resolvedPath,
+      source: 'env',
+      searchedPaths: [resolvedPath]
+    };
+  }
+
+  const localPath = path.resolve(cwd, DEFAULT_CONFIG_FILENAME);
+  const userPath = path.join(homeDir, DEFAULT_USER_CONFIG_DIRNAME, DEFAULT_CONFIG_FILENAME);
+  const searchedPaths = [localPath, userPath];
+
+  if (existsSync(localPath)) {
+    return {
+      resolvedPath: localPath,
+      source: 'local',
+      searchedPaths
+    };
+  }
+
+  if (existsSync(userPath)) {
+    return {
+      resolvedPath: userPath,
+      source: 'user',
+      searchedPaths
+    };
+  }
+
+  return {
+    resolvedPath: undefined,
+    source: 'none',
+    searchedPaths
+  };
 }
 
 export function parseTargetSpec(spec: string): DownstreamTargetConfig {
@@ -167,13 +324,13 @@ export function parseOAuthClientSpec(spec: string): OAuthClientConfig {
   return { clientId, clientSecret };
 }
 
-function parseTargetsJson(rawJson: string): DownstreamTargetConfig[] {
+function parseTargetsJson(rawJson: string, sourceLabel: string): DownstreamTargetConfig[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
   } catch (error) {
     throw new CliArgumentError(
-      `Invalid --targets JSON: ${error instanceof Error ? error.message : String(error)}`
+      `Invalid ${sourceLabel} JSON: ${error instanceof Error ? error.message : String(error)}`
     );
   }
 
@@ -181,7 +338,7 @@ function parseTargetsJson(rawJson: string): DownstreamTargetConfig[] {
     const validated = TargetEntrySchema.array().safeParse(parsed);
     if (!validated.success) {
       throw new CliArgumentError(
-        `Invalid --targets array: ${formatZodIssues(validated.error.issues)}`
+        `Invalid ${sourceLabel} array: ${formatZodIssues(validated.error.issues)}`
       );
     }
     try {
@@ -197,7 +354,7 @@ function parseTargetsJson(rawJson: string): DownstreamTargetConfig[] {
     const validated = TargetsRecordSchema.safeParse(parsed);
     if (!validated.success) {
       throw new CliArgumentError(
-        `Invalid --targets object: ${formatZodIssues(validated.error.issues)}`
+        `Invalid ${sourceLabel} object: ${formatZodIssues(validated.error.issues)}`
       );
     }
     try {
@@ -209,17 +366,66 @@ function parseTargetsJson(rawJson: string): DownstreamTargetConfig[] {
     }
   }
 
-  throw new CliArgumentError('--targets must be a JSON object or array.');
+  throw new CliArgumentError(`${sourceLabel} must be a JSON object or array.`);
 }
 
-function loadConfigFile(rawPath: string, cwd: string): ParsedProxyConfigFile {
-  const resolvedPath = path.resolve(cwd, rawPath);
+function parseEnvBoolean(raw: string | undefined, envName: string): boolean | undefined {
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+    return false;
+  }
+  throw new CliArgumentError(
+    `Invalid boolean value "${raw}" for ${envName}. Use true/false or 1/0.`,
+    { showHelp: false }
+  );
+}
+
+function parseEnvOAuthClients(raw: string | undefined): OAuthClientConfig[] | undefined {
+  if (raw === undefined || raw.trim() === '') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new CliArgumentError(
+        `Invalid MCP_ROUTE_PROXY_OAUTH_CLIENTS JSON: ${error instanceof Error ? error.message : String(error)}`,
+        { showHelp: false }
+      );
+    }
+    const validated = OAuthClientFileSchema.array().safeParse(parsed);
+    if (!validated.success) {
+      throw new CliArgumentError(
+        `Invalid MCP_ROUTE_PROXY_OAUTH_CLIENTS: ${formatZodIssues(validated.error.issues)}`,
+        { showHelp: false }
+      );
+    }
+    return validated.data;
+  }
+
+  return trimmed
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+    .map(parseOAuthClientSpec);
+}
+
+function loadConfigFile(resolvedPath: string): ParsedProxyConfigFile {
   let rawContent: string;
   try {
     rawContent = readFileSync(resolvedPath, 'utf8');
   } catch (error) {
     throw new CliArgumentError(
-      `Failed to read config file "${resolvedPath}": ${error instanceof Error ? error.message : String(error)}`
+      `Failed to read config file "${resolvedPath}": ${error instanceof Error ? error.message : String(error)}`,
+      { showHelp: false }
     );
   }
 
@@ -228,14 +434,16 @@ function loadConfigFile(rawPath: string, cwd: string): ParsedProxyConfigFile {
     parsedJson = JSON.parse(rawContent);
   } catch (error) {
     throw new CliArgumentError(
-      `Invalid JSON in config file "${resolvedPath}": ${error instanceof Error ? error.message : String(error)}`
+      `Invalid JSON in config file "${resolvedPath}": ${error instanceof Error ? error.message : String(error)}`,
+      { showHelp: false }
     );
   }
 
   const validated = ProxyConfigFileSchema.safeParse(parsedJson);
   if (!validated.success) {
     throw new CliArgumentError(
-      `Invalid config file "${resolvedPath}": ${formatZodIssues(validated.error.issues)}`
+      `Invalid config file "${resolvedPath}": ${formatZodIssues(validated.error.issues)}`,
+      { showHelp: false }
     );
   }
 
@@ -257,58 +465,13 @@ function parsePositiveInt(value: string, flagName: string, max?: number): number
   return num;
 }
 
-export function parseCliArgs(
-  argv: string[],
-  options: { cwd?: string } = {}
-): CliParseOutcome {
-  let parsed: ReturnType<typeof parseArgs>;
-  try {
-    parsed = parseArgs({
-      args: argv,
-      strict: true,
-      allowPositionals: false,
-      options: {
-        config: { type: 'string', short: 'c' },
-        target: { type: 'string', short: 't', multiple: true },
-        targets: { type: 'string' },
-        port: { type: 'string', short: 'p' },
-        host: { type: 'string', short: 'H' },
-        path: { type: 'string' },
-        stateless: { type: 'boolean' },
-        param: { type: 'string' },
-        'param-description': { type: 'string' },
-        'allowed-hosts': { type: 'string' },
-        timeout: { type: 'string' },
-        eager: { type: 'boolean' },
-        'oauth-client': { type: 'string', multiple: true },
-        'oauth-token-path': { type: 'string' },
-        'oauth-token-ttl': { type: 'string' },
-        'oauth-issuer': { type: 'string' },
-        'oauth-signing-secret': { type: 'string' },
-        'oauth-scope': { type: 'string', multiple: true },
-        'no-auth': { type: 'boolean' },
-        help: { type: 'boolean', short: 'h' },
-        version: { type: 'boolean', short: 'v' }
-      }
-    });
-  } catch (error) {
-    throw new CliArgumentError(
-      error instanceof Error ? error.message : String(error)
-    );
-  }
-
-  const values = parsed.values;
-  if (values.help) {
-    return { kind: 'help' };
-  }
-  if (values.version) {
-    return { kind: 'version' };
-  }
-
-  const fileConfig =
-    typeof values.config === 'string'
-      ? loadConfigFile(values.config, options.cwd ?? process.cwd())
-      : undefined;
+function buildEffectiveConfig(params: {
+  values: Record<string, string | boolean | Array<string | boolean> | undefined>;
+  fileConfig?: ParsedProxyConfigFile;
+  env: NodeJS.ProcessEnv;
+  allowEmptyTargets: boolean;
+}): ProxyConfig {
+  const { values, fileConfig, env, allowEmptyTargets } = params;
 
   const hasCliTargets =
     typeof values.targets === 'string' ||
@@ -326,7 +489,7 @@ export function parseCliArgs(
     };
 
     if (typeof values.targets === 'string') {
-      for (const target of parseTargetsJson(values.targets)) {
+      for (const target of parseTargetsJson(values.targets, '--targets')) {
         addTarget(target);
       }
     }
@@ -338,12 +501,18 @@ export function parseCliArgs(
         }
       }
     }
+  } else if (env.MCP_ROUTE_PROXY_TARGETS?.trim()) {
+    targetList = parseTargetsJson(
+      env.MCP_ROUTE_PROXY_TARGETS,
+      'MCP_ROUTE_PROXY_TARGETS'
+    );
   } else if (fileConfig?.targets) {
     try {
       targetList = normalizeTargetList(fileConfig.targets);
     } catch (error) {
       throw new CliArgumentError(
-        error instanceof Error ? error.message : String(error)
+        error instanceof Error ? error.message : String(error),
+        { showHelp: false }
       );
     }
   }
@@ -351,24 +520,25 @@ export function parseCliArgs(
   const port =
     typeof values.port === 'string'
       ? parsePositiveInt(values.port, '--port', 65535)
-      : (fileConfig?.port ?? DEFAULT_PORT);
+      : env.MCP_ROUTE_PROXY_PORT?.trim()
+        ? parsePositiveInt(env.MCP_ROUTE_PROXY_PORT, 'MCP_ROUTE_PROXY_PORT', 65535)
+        : (fileConfig?.port ?? DEFAULT_PORT);
 
   const host =
     typeof values.host === 'string'
       ? values.host.trim()
-      : (fileConfig?.host ?? DEFAULT_HOST);
+      : env.MCP_ROUTE_PROXY_HOST?.trim() || fileConfig?.host || DEFAULT_HOST;
   if (host.length === 0) {
     throw new CliArgumentError('--host must not be empty.');
   }
 
   let mcpPath: string;
   try {
-    mcpPath = normalizeEndpointPath(
+    const rawPath =
       typeof values.path === 'string'
         ? values.path
-        : (fileConfig?.mcpPath ?? DEFAULT_MCP_PATH),
-      '--path'
-    );
+        : env.MCP_ROUTE_PROXY_PATH?.trim() || fileConfig?.mcpPath || DEFAULT_MCP_PATH;
+    mcpPath = normalizeEndpointPath(rawPath, '--path');
   } catch (error) {
     throw new CliArgumentError(error instanceof Error ? error.message : String(error));
   }
@@ -376,7 +546,9 @@ export function parseCliArgs(
   const routeParamName =
     typeof values.param === 'string'
       ? values.param.trim()
-      : (fileConfig?.routeParamName ?? DEFAULT_ROUTE_PARAM);
+      : env.MCP_ROUTE_PROXY_PARAM?.trim() ||
+        fileConfig?.routeParamName ||
+        DEFAULT_ROUTE_PARAM;
   if (!ROUTE_PARAM_REGEX.test(routeParamName)) {
     throw new CliArgumentError(
       `Invalid --param "${routeParamName}". Must start with a letter and contain only [a-zA-Z0-9_-] (max 64 chars).`
@@ -387,11 +559,17 @@ export function parseCliArgs(
     typeof values['param-description'] === 'string' &&
     values['param-description'].trim().length > 0
       ? values['param-description'].trim()
-      : (fileConfig?.routeParamDescription ?? DEFAULT_ROUTE_PARAM_DESCRIPTION);
+      : env.MCP_ROUTE_PROXY_PARAM_DESCRIPTION?.trim() ||
+        fileConfig?.routeParamDescription ||
+        DEFAULT_ROUTE_PARAM_DESCRIPTION;
 
-  const allowedHosts =
+  const allowedHostsRaw =
     typeof values['allowed-hosts'] === 'string'
       ? values['allowed-hosts']
+      : env.MCP_ROUTE_PROXY_ALLOWED_HOSTS;
+  const allowedHosts =
+    allowedHostsRaw !== undefined
+      ? allowedHostsRaw
           .split(',')
           .map((item) => item.trim())
           .filter((item) => item.length > 0)
@@ -400,12 +578,22 @@ export function parseCliArgs(
   const timeoutMs =
     typeof values.timeout === 'string'
       ? parsePositiveInt(values.timeout, '--timeout')
-      : (fileConfig?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+      : env.MCP_ROUTE_PROXY_TIMEOUT?.trim()
+        ? parsePositiveInt(env.MCP_ROUTE_PROXY_TIMEOUT, 'MCP_ROUTE_PROXY_TIMEOUT')
+        : (fileConfig?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 
+  const envStateless = parseEnvBoolean(
+    env.MCP_ROUTE_PROXY_STATELESS,
+    'MCP_ROUTE_PROXY_STATELESS'
+  );
   const stateless =
-    values.stateless === true ? true : (fileConfig?.stateless ?? false);
+    values.stateless === true
+      ? true
+      : (envStateless ?? fileConfig?.stateless ?? false);
+
+  const envEager = parseEnvBoolean(env.MCP_ROUTE_PROXY_EAGER, 'MCP_ROUTE_PROXY_EAGER');
   const eagerConnect =
-    values.eager === true ? true : (fileConfig?.eagerConnect ?? false);
+    values.eager === true ? true : (envEager ?? fileConfig?.eagerConnect ?? false);
 
   const cliOAuthClients: OAuthClientConfig[] = Array.isArray(values['oauth-client'])
     ? values['oauth-client']
@@ -417,6 +605,13 @@ export function parseCliArgs(
     ? values['oauth-scope']
         .filter((s): s is string => typeof s === 'string')
         .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+    : undefined;
+
+  const envOAuthClients = parseEnvOAuthClients(env.MCP_ROUTE_PROXY_OAUTH_CLIENTS);
+  const envOAuthScopes = env.MCP_ROUTE_PROXY_OAUTH_SCOPES?.trim()
+    ? env.MCP_ROUTE_PROXY_OAUTH_SCOPES.trim()
+        .split(/[\s,]+/)
         .filter((s) => s.length > 0)
     : undefined;
 
@@ -432,43 +627,64 @@ export function parseCliArgs(
     throw new CliArgumentError('Cannot combine --no-auth with --oauth-* options.');
   }
 
-  let auth: OAuthAuthConfig | undefined;
+  const envNoAuth =
+    parseEnvBoolean(env.MCP_ROUTE_PROXY_NO_AUTH, 'MCP_ROUTE_PROXY_NO_AUTH') === true;
+
+  const hasEnvClients = envOAuthClients !== undefined && envOAuthClients.length > 0;
   const authEnabled =
     values['no-auth'] === true
       ? false
       : hasAnyCliOAuthOption
         ? true
-        : (fileConfig?.auth?.enabled ?? false);
+        : envNoAuth
+          ? false
+          : hasEnvClients
+            ? true
+            : (fileConfig?.auth?.enabled ?? false);
 
+  let auth: OAuthAuthConfig | undefined;
   if (authEnabled) {
     const fileAuth = fileConfig?.auth;
     const tokenPath =
       typeof values['oauth-token-path'] === 'string'
         ? values['oauth-token-path']
-        : (fileAuth?.tokenPath ?? DEFAULT_OAUTH_TOKEN_PATH);
+        : env.MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH?.trim() ||
+          fileAuth?.tokenPath ||
+          DEFAULT_OAUTH_TOKEN_PATH;
 
     const tokenTtlSeconds =
       typeof values['oauth-token-ttl'] === 'string'
         ? parsePositiveInt(values['oauth-token-ttl'], '--oauth-token-ttl')
-        : (fileAuth?.tokenTtlSeconds ?? DEFAULT_OAUTH_TOKEN_TTL_SECONDS);
+        : env.MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL?.trim()
+          ? parsePositiveInt(
+              env.MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL,
+              'MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL'
+            )
+          : (fileAuth?.tokenTtlSeconds ?? DEFAULT_OAUTH_TOKEN_TTL_SECONDS);
 
     const issuer =
       typeof values['oauth-issuer'] === 'string'
         ? values['oauth-issuer']
-        : fileAuth?.issuer;
+        : env.MCP_ROUTE_PROXY_OAUTH_ISSUER?.trim() || fileAuth?.issuer;
 
     const signingSecret =
       typeof values['oauth-signing-secret'] === 'string'
         ? values['oauth-signing-secret']
-        : fileAuth?.signingSecret;
+        : env.MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET || fileAuth?.signingSecret;
 
     const requiredScopes =
       cliOAuthScopes && cliOAuthScopes.length > 0
         ? cliOAuthScopes
-        : fileAuth?.requiredScopes;
+        : envOAuthScopes && envOAuthScopes.length > 0
+          ? envOAuthScopes
+          : fileAuth?.requiredScopes;
 
     const clients =
-      cliOAuthClients.length > 0 ? cliOAuthClients : (fileAuth?.clients ?? []);
+      cliOAuthClients.length > 0
+        ? cliOAuthClients
+        : envOAuthClients && envOAuthClients.length > 0
+          ? envOAuthClients
+          : (fileAuth?.clients ?? []);
 
     auth = {
       tokenPath,
@@ -480,27 +696,324 @@ export function parseCliArgs(
     };
   }
 
-  let finalConfig: ProxyConfig;
   try {
-    finalConfig = validateFinalProxyConfig({
-      host,
-      port,
-      mcpPath,
-      stateless,
-      routeParamName,
-      routeParamDescription,
-      allowedHosts: allowedHosts && allowedHosts.length > 0 ? allowedHosts : undefined,
-      timeoutMs,
-      eagerConnect,
-      targets: targetList,
-      ...(auth ? { auth } : {})
+    return validateFinalProxyConfig(
+      {
+        host,
+        port,
+        mcpPath,
+        stateless,
+        routeParamName,
+        routeParamDescription,
+        allowedHosts: allowedHosts && allowedHosts.length > 0 ? allowedHosts : undefined,
+        timeoutMs,
+        eagerConnect,
+        targets: targetList,
+        ...(auth ? { auth } : {})
+      },
+      { allowEmptyTargets }
+    );
+  } catch (error) {
+    throw new CliArgumentError(error instanceof Error ? error.message : String(error), {
+      showHelp: false
+    });
+  }
+}
+
+function parseInitConfigArgs(
+  subArgs: string[],
+  cwd: string,
+  homeDir: string,
+  env: NodeJS.ProcessEnv
+): CliParseOutcome {
+  let parsed: ReturnType<typeof parseArgs>;
+  try {
+    parsed = parseArgs({
+      args: subArgs,
+      strict: true,
+      allowPositionals: true,
+      options: {
+        force: { type: 'boolean', short: 'f' },
+        help: { type: 'boolean', short: 'h' }
+      }
     });
   } catch (error) {
-    throw new CliArgumentError(error instanceof Error ? error.message : String(error));
+    throw new CliArgumentError(
+      error instanceof Error ? error.message : String(error)
+    );
   }
+
+  if (parsed.values.help) {
+    return { kind: 'help' };
+  }
+
+  if (parsed.positionals.length > 1) {
+    throw new CliArgumentError(
+      `init-config accepts at most one path argument, got ${parsed.positionals.length}.`
+    );
+  }
+
+  const rawTarget =
+    parsed.positionals[0] ??
+    env.MCP_ROUTE_PROXY_CONFIG?.trim() ??
+    DEFAULT_CONFIG_FILENAME;
+
+  return {
+    kind: 'init-config',
+    targetPath: resolveUserPath(rawTarget, cwd, homeDir),
+    force: parsed.values.force === true
+  };
+}
+
+function parseConfigSubcommandArgs(
+  subArgs: string[],
+  cwd: string,
+  homeDir: string,
+  env: NodeJS.ProcessEnv
+): CliParseOutcome {
+  const subcommand = subArgs[0];
+  if (!subcommand || subcommand === '--help' || subcommand === '-h') {
+    return { kind: 'help' };
+  }
+
+  const rest = subArgs.slice(1);
+
+  if (subcommand === 'schema') {
+    let parsed: ReturnType<typeof parseArgs>;
+    try {
+      parsed = parseArgs({
+        args: rest,
+        strict: true,
+        allowPositionals: false,
+        options: {
+          help: { type: 'boolean', short: 'h' }
+        }
+      });
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+    if (parsed.values.help) {
+      return { kind: 'help' };
+    }
+    return { kind: 'config-schema' };
+  }
+
+  if (subcommand === 'path') {
+    let parsed: ReturnType<typeof parseArgs>;
+    try {
+      parsed = parseArgs({
+        args: rest,
+        strict: true,
+        allowPositionals: false,
+        options: {
+          config: { type: 'string', short: 'c' },
+          help: { type: 'boolean', short: 'h' }
+        }
+      });
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+    if (parsed.values.help) {
+      return { kind: 'help' };
+    }
+    const location = resolveConfigLocation({
+      cliConfigPath:
+        typeof parsed.values.config === 'string' ? parsed.values.config : undefined,
+      cwd,
+      homeDir,
+      env
+    });
+    return {
+      kind: 'config-path',
+      resolvedPath: location.resolvedPath,
+      source: location.source,
+      searchedPaths: location.searchedPaths
+    };
+  }
+
+  if (subcommand === 'validate') {
+    let parsed: ReturnType<typeof parseArgs>;
+    try {
+      parsed = parseArgs({
+        args: rest,
+        strict: true,
+        allowPositionals: true,
+        options: {
+          config: { type: 'string', short: 'c' },
+          help: { type: 'boolean', short: 'h' }
+        }
+      });
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+    if (parsed.values.help) {
+      return { kind: 'help' };
+    }
+    if (parsed.positionals.length > 1) {
+      throw new CliArgumentError(
+        `config validate accepts at most one path argument, got ${parsed.positionals.length}.`
+      );
+    }
+
+    const explicitPath =
+      parsed.positionals[0] ??
+      (typeof parsed.values.config === 'string' ? parsed.values.config : undefined);
+    const location = resolveConfigLocation({
+      cliConfigPath: explicitPath,
+      cwd,
+      homeDir,
+      env
+    });
+
+    if (!location.resolvedPath) {
+      throw new CliArgumentError(
+        `No config file found to validate (searched: ${location.searchedPaths.join(', ')}). Pass a path: mcp-route-proxy config validate <path>`,
+        { showHelp: false }
+      );
+    }
+
+    const fileConfig = loadConfigFile(location.resolvedPath);
+    let validatedConfig: ProxyConfig;
+    try {
+      validatedConfig = buildEffectiveConfig({
+        values: {},
+        fileConfig,
+        env: {},
+        allowEmptyTargets: false
+      });
+    } catch (error) {
+      throw new CliArgumentError(
+        `Invalid config file "${location.resolvedPath}": ${error instanceof Error ? error.message : String(error)}`,
+        { showHelp: false }
+      );
+    }
+
+    return {
+      kind: 'config-validate',
+      filePath: location.resolvedPath,
+      config: validatedConfig
+    };
+  }
+
+  if (subcommand === 'show') {
+    let parsed: ReturnType<typeof parseArgs>;
+    try {
+      parsed = parseArgs({
+        args: rest,
+        strict: true,
+        allowPositionals: false,
+        options: {
+          ...SERVER_PARSE_OPTIONS,
+          'show-secrets': { type: 'boolean' }
+        }
+      });
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+    if (parsed.values.help) {
+      return { kind: 'help' };
+    }
+
+    const location = resolveConfigLocation({
+      cliConfigPath:
+        typeof parsed.values.config === 'string' ? parsed.values.config : undefined,
+      cwd,
+      homeDir,
+      env
+    });
+    const fileConfig = location.resolvedPath
+      ? loadConfigFile(location.resolvedPath)
+      : undefined;
+
+    const effectiveConfig = buildEffectiveConfig({
+      values: parsed.values,
+      fileConfig,
+      env,
+      allowEmptyTargets: true
+    });
+
+    return {
+      kind: 'config-show',
+      resolvedPath: location.resolvedPath,
+      source: location.source,
+      effectiveConfig,
+      showSecrets: parsed.values['show-secrets'] === true
+    };
+  }
+
+  throw new CliArgumentError(
+    `Unknown config subcommand "${subcommand}". Use: path, show, schema, validate.`
+  );
+}
+
+export function parseCliArgs(
+  argv: string[],
+  options: ParseCliOptions = {}
+): CliParseOutcome {
+  const cwd = options.cwd ?? process.cwd();
+  const homeDir = options.homeDir ?? homedir();
+  const env = options.env ?? process.env;
+
+  if (argv[0] === 'init-config') {
+    return parseInitConfigArgs(argv.slice(1), cwd, homeDir, env);
+  }
+
+  if (argv[0] === 'config') {
+    return parseConfigSubcommandArgs(argv.slice(1), cwd, homeDir, env);
+  }
+
+  let parsed: ReturnType<typeof parseArgs>;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: false,
+      options: SERVER_PARSE_OPTIONS
+    });
+  } catch (error) {
+    throw new CliArgumentError(
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+
+  const values = parsed.values;
+  if (values.help) {
+    return { kind: 'help' };
+  }
+  if (values.version) {
+    return { kind: 'version' };
+  }
+
+  const location = resolveConfigLocation({
+    cliConfigPath: typeof values.config === 'string' ? values.config : undefined,
+    cwd,
+    homeDir,
+    env
+  });
+
+  const fileConfig = location.resolvedPath
+    ? loadConfigFile(location.resolvedPath)
+    : undefined;
+
+  const finalConfig = buildEffectiveConfig({
+    values,
+    fileConfig,
+    env,
+    allowEmptyTargets: false
+  });
 
   return {
     kind: 'run',
-    config: finalConfig
+    config: finalConfig,
+    ...(location.resolvedPath ? { configPath: location.resolvedPath } : {}),
+    configSource: location.source
   };
 }

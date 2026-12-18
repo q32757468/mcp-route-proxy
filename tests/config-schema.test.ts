@@ -4,8 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   CONFIG_SCHEMA_URL,
+  createDefaultConfigTemplate,
   generateConfigJsonSchema,
   ProxyConfigFileSchema,
+  redactProxyConfigSecrets,
   validateFinalProxyConfig
 } from '../src/config-schema.js';
 
@@ -86,5 +88,41 @@ describe('config schema and JSON schema file', () => {
         }
       }).success
     ).toBe(false);
+  });
+
+  it('creates a valid default config template and redacts secrets safely', () => {
+    const template = createDefaultConfigTemplate();
+    expect(template.$schema).toBe(CONFIG_SCHEMA_URL);
+    const parsed = ProxyConfigFileSchema.parse(template);
+    const validated = validateFinalProxyConfig({
+      host: parsed.host,
+      port: parsed.port,
+      mcpPath: parsed.mcpPath,
+      stateless: parsed.stateless,
+      routeParamName: parsed.routeParamName,
+      routeParamDescription: parsed.routeParamDescription,
+      allowedHosts: parsed.allowedHosts,
+      timeoutMs: parsed.timeoutMs,
+      eagerConnect: parsed.eagerConnect,
+      targets: [
+        { id: 'prod', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' }
+      ],
+      auth: parsed.auth
+        ? {
+            tokenPath: parsed.auth.tokenPath,
+            tokenTtlSeconds: parsed.auth.tokenTtlSeconds,
+            signingSecret: parsed.auth.signingSecret,
+            clients: parsed.auth.clients
+          }
+        : undefined
+    });
+
+    const redacted = redactProxyConfigSecrets(validated) as {
+      auth?: { signingSecret?: string; clients: Array<{ clientSecret: string }> };
+    };
+    expect(redacted.auth?.signingSecret).toBe('[REDACTED]');
+    expect(redacted.auth?.clients[0]?.clientSecret).toBe('[REDACTED]');
+    expect(validated.auth?.signingSecret).not.toBe('[REDACTED]');
+    expect(validated.auth?.clients[0]?.clientSecret).not.toBe('[REDACTED]');
   });
 });

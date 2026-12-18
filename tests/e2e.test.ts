@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { Server as NodeHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -936,5 +936,104 @@ describe('mcp-route-proxy end-to-end', () => {
     const router = new TargetRouter(config, silentLogger);
     cleanups.push(() => router.close());
     await expect(router.initialize()).rejects.toThrow(/already defines parameter "id"/);
+  });
+
+  it('supports init-config and config subcommands (path, show, schema, validate) via compiled CLI', () => {
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const cliPath = path.resolve(currentDir, '../dist/cli.js');
+    const rootDir = path.resolve(currentDir, '..');
+
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'mcp-route-proxy-subcmd-e2e-'));
+    cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
+    const homeDir = path.join(tempDir, 'home');
+    const cwd = path.join(tempDir, 'workspace');
+    const runCli = (args: string[], extraEnv: Record<string, string> = {}) =>
+      spawnSync(process.execPath, [cliPath, ...args], {
+        cwd: tempDir,
+        env: { ...process.env, HOME: homeDir, ...extraEnv },
+        encoding: 'utf8'
+      });
+
+    // 1. config schema matches repo mcp-route-proxy.schema.json
+    const schemaRes = runCli(['config', 'schema']);
+    expect(schemaRes.status).toBe(0);
+    const diskSchema = JSON.parse(
+      readFileSync(path.join(rootDir, 'mcp-route-proxy.schema.json'), 'utf8')
+    ) as unknown;
+    expect(JSON.parse(schemaRes.stdout)).toEqual(diskSchema);
+
+    // 2. init-config creates config file and refuses overwrite without --force
+    const targetConfigPath = path.join(cwd, 'mcp-route-proxy.config.json');
+    const initRes = runCli(['init-config', targetConfigPath]);
+    expect(initRes.status).toBe(0);
+    expect(initRes.stdout).toContain(`Created config file: ${targetConfigPath}`);
+
+    const dupInitRes = runCli(['init-config', targetConfigPath]);
+    expect(dupInitRes.status).toBe(1);
+    expect(dupInitRes.stderr).toContain('--force');
+
+    const forceInitRes = runCli(['init-config', targetConfigPath, '--force']);
+    expect(forceInitRes.status).toBe(0);
+
+    // 3. config validate succeeds on generated config and fails on invalid config
+    const validateRes = runCli(['config', 'validate', targetConfigPath]);
+    expect(validateRes.status).toBe(0);
+    expect(validateRes.stdout).toContain(`Valid config: ${targetConfigPath}`);
+
+    const badPath = path.join(tempDir, 'bad.json');
+    writeFileSync(badPath, JSON.stringify({ unknownField: 123 }), 'utf8');
+    const badValidateRes = runCli(['config', 'validate', badPath]);
+    expect(badValidateRes.status).toBe(1);
+    expect(badValidateRes.stderr).toContain('Invalid config file');
+
+    // 4. config path & config show pick up ./mcp-route-proxy.config.json + env overrides + redaction
+    const pathRes = spawnSync(process.execPath, [cliPath, 'config', 'path'], {
+      cwd,
+      env: { ...process.env, HOME: homeDir },
+      encoding: 'utf8'
+    });
+    expect(pathRes.status).toBe(0);
+    expect(pathRes.stdout.trim()).toBe(targetConfigPath);
+
+    const showRes = spawnSync(process.execPath, [cliPath, 'config', 'show'], {
+      cwd,
+      env: { ...process.env, HOME: homeDir, MCP_ROUTE_PROXY_PORT: '3777' },
+      encoding: 'utf8'
+    });
+    expect(showRes.status).toBe(0);
+    const shown = JSON.parse(showRes.stdout) as {
+      configPath: string;
+      configSource: string;
+      effectiveConfig: {
+        port: number;
+        auth: {
+          signingSecret: string;
+          clients: Array<{ clientSecret: string }>;
+        };
+      };
+    };
+    expect(shown.configPath).toBe(targetConfigPath);
+    expect(shown.configSource).toBe('local');
+    expect(shown.effectiveConfig.port).toBe(3777);
+    expect(shown.effectiveConfig.auth.signingSecret).toBe('[REDACTED]');
+    expect(shown.effectiveConfig.auth.clients[0]?.clientSecret).toBe('[REDACTED]');
+
+    const showRawRes = spawnSync(
+      process.execPath,
+      [cliPath, 'config', 'show', '--show-secrets'],
+      {
+        cwd,
+        env: { ...process.env, HOME: homeDir },
+        encoding: 'utf8'
+      }
+    );
+    expect(showRawRes.status).toBe(0);
+    const shownRaw = JSON.parse(showRawRes.stdout) as {
+      effectiveConfig: {
+        auth: { signingSecret: string; clients: Array<{ clientSecret: string }> };
+      };
+    };
+    expect(shownRaw.effectiveConfig.auth.signingSecret).not.toBe('[REDACTED]');
+    expect(shownRaw.effectiveConfig.auth.clients[0]?.clientSecret).not.toBe('[REDACTED]');
   });
 });

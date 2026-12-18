@@ -6,7 +6,7 @@ Unified MCP multiplexer/proxy server that converges multiple homogeneous Streama
 
 - **Single unified Streamable HTTP MCP entry point**: Exposes one fixed HTTP URL (`/mcp`, stateful by default or `--stateless`) while forwarding tools to multiple downstream Streamable HTTP MCP instances.
 - **Self-issued OAuth 2.0 (`client_credentials`) authentication**: Built-in `client_id` + `client_secret` token issuance (`POST /oauth/token`), HS256 JWT Bearer verification, and RFC 9728 / RFC 8414 discovery metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`).
-- **JSON configuration file + JSON Schema**: Supports full configuration via `-c, --config <path>` with strict validation and an accompanying [mcp-route-proxy.schema.json](https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json) for IDE autocomplete and AI agent comprehension (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)).
+- **JSON configuration file, CLI generators & JSON Schema**: Supports automatic config discovery, `init-config` scaffolding, `config path|show|schema|validate` inspection commands, strict validation, and an accompanying [mcp-route-proxy.schema.json](https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json) for IDE autocomplete and AI agent comprehension (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)).
 - **Conflict-safe parameter injection**: Injects a required string parameter (`mcp_instance_id` by default, customizable via `--param`) without `enum` restrictions, detects schema naming collisions, and strips the routing parameter before forwarding calls downstream.
 
 ## Usage
@@ -18,9 +18,35 @@ pnpm install
 pnpm build
 ```
 
-### Run via Config File
+### Generate, Inspect & Validate Configuration
 
-Create a config file based on [mcp-route-proxy.example.json](mcp-route-proxy.example.json):
+```bash
+# Generate default config at ./mcp-route-proxy.config.json (refuses to overwrite unless --force is passed)
+npx -y mcp-route-proxy init-config
+npx -y mcp-route-proxy init-config ~/.mcp-route-proxy/mcp-route-proxy.config.json --force
+
+# Inspect resolved config path & effective merged config (after env/CLI overrides)
+npx -y mcp-route-proxy config path
+npx -y mcp-route-proxy config show
+
+# Print full JSON Schema (all fields, types, defaults, descriptions)
+npx -y mcp-route-proxy config schema
+
+# Validate a config file (catches unknown keys, bad types, out-of-range values)
+npx -y mcp-route-proxy config validate ./mcp-route-proxy.config.json
+```
+
+**Config Discovery & Override Precedence** (lowest to highest):
+1. Built-in defaults
+2. Config file — searched in order:
+   - `-c` / `--config <path>`
+   - `MCP_ROUTE_PROXY_CONFIG` environment variable
+   - `./mcp-route-proxy.config.json` (current working directory)
+   - `~/.mcp-route-proxy/mcp-route-proxy.config.json` (user home directory)
+3. Environment variables (`MCP_ROUTE_PROXY_*`)
+4. CLI flags
+
+Example config (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)):
 
 ```json
 {
@@ -51,9 +77,10 @@ Create a config file based on [mcp-route-proxy.example.json](mcp-route-proxy.exa
 }
 ```
 
-Start with `-c` / `--config` (CLI flags override values from the config file):
+Start using the auto-discovered config or pass `-c`:
 
 ```bash
+npx mcp-route-proxy
 npx mcp-route-proxy -c ./mcp-route-proxy.config.json
 ```
 
@@ -90,8 +117,13 @@ curl -s -X POST http://127.0.0.1:3100/oauth/token \
 
 Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontextprotocol/sdk`'s `ClientCredentialsProvider`).
 
-### CLI Options
+### CLI Commands & Options
 
+- `init-config [path] [--force]`: Generate a starter JSON config file (default: `./mcp-route-proxy.config.json`).
+- `config path [-c <path>]`: Print the resolved config file path.
+- `config show [options] [--show-secrets]`: Print the effective merged configuration as JSON (secrets redacted by default).
+- `config schema`: Print the full JSON Schema (`mcp-route-proxy.schema.json`) to stdout.
+- `config validate [path]`: Validate a config file strictly.
 - `-c, --config <path>`: Path to JSON configuration file.
 - `-t, --target <id=url>`: Downstream Streamable HTTP target mapping (repeatable; `<id>` cannot contain spaces or `=`).
 - `--targets <json>`: JSON object (`{"id":"url"}`) or array (`[{"id":"...","url":"..."}]`).
@@ -110,9 +142,13 @@ Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontex
 - `--oauth-issuer <url>`: Explicit OAuth issuer base URL (defaults to incoming request origin).
 - `--oauth-signing-secret <secret>`: HMAC-SHA256 secret (min 16 chars) for signing JWT access tokens.
 - `--oauth-scope <scope>`: Required OAuth scope on incoming Bearer tokens (repeatable).
-- `--no-auth`: Disable OAuth authentication even if enabled in `--config`.
+- `--no-auth`: Disable OAuth authentication even if enabled in config/env.
 - `-h, --help`: Show help.
 - `-v, --version`: Show version.
+
+### Environment Variables
+
+- `MCP_ROUTE_PROXY_CONFIG`, `MCP_ROUTE_PROXY_HOST`, `MCP_ROUTE_PROXY_PORT`, `MCP_ROUTE_PROXY_PATH`, `MCP_ROUTE_PROXY_STATELESS`, `MCP_ROUTE_PROXY_PARAM`, `MCP_ROUTE_PROXY_PARAM_DESCRIPTION`, `MCP_ROUTE_PROXY_ALLOWED_HOSTS`, `MCP_ROUTE_PROXY_TIMEOUT`, `MCP_ROUTE_PROXY_EAGER`, `MCP_ROUTE_PROXY_TARGETS`, `MCP_ROUTE_PROXY_OAUTH_CLIENTS`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL`, `MCP_ROUTE_PROXY_OAUTH_ISSUER`, `MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET`, `MCP_ROUTE_PROXY_OAUTH_SCOPES`, `MCP_ROUTE_PROXY_NO_AUTH`.
 
 ### HTTP Endpoints & Agent Behavior
 

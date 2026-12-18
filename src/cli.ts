@@ -1,6 +1,12 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { CliArgumentError, getHelpText, parseCliArgs } from './cli-parser.js';
+import {
+  createDefaultConfigTemplate,
+  generateConfigJsonSchema,
+  redactProxyConfigSecrets
+} from './config-schema.js';
 import { TargetRouter } from './router.js';
 import { startProxyHttpServer } from './server/http-server.js';
 import type { Logger } from './types.js';
@@ -36,8 +42,74 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { config } = outcome;
+  if (outcome.kind === 'config-schema') {
+    console.log(JSON.stringify(generateConfigJsonSchema(), null, 2));
+    return;
+  }
+
+  if (outcome.kind === 'config-path') {
+    if (outcome.resolvedPath) {
+      console.log(outcome.resolvedPath);
+    } else {
+      console.log(
+        `No config file found (searched: ${outcome.searchedPaths.join(', ')})`
+      );
+    }
+    return;
+  }
+
+  if (outcome.kind === 'config-show') {
+    const effectiveConfig = outcome.showSecrets
+      ? outcome.effectiveConfig
+      : redactProxyConfigSecrets(outcome.effectiveConfig);
+    console.log(
+      JSON.stringify(
+        {
+          configPath: outcome.resolvedPath ?? null,
+          configSource: outcome.source,
+          effectiveConfig
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (outcome.kind === 'config-validate') {
+    const authSummary = outcome.config.auth
+      ? `enabled (${outcome.config.auth.clients.length} client(s))`
+      : 'disabled';
+    console.log(
+      `Valid config: ${outcome.filePath} (targets: ${outcome.config.targets.length}, auth: ${authSummary})`
+    );
+    return;
+  }
+
+  if (outcome.kind === 'init-config') {
+    if (existsSync(outcome.targetPath) && !outcome.force) {
+      throw new CliArgumentError(
+        `Config file already exists: ${outcome.targetPath}. Pass --force to overwrite.`,
+        { showHelp: false }
+      );
+    }
+    mkdirSync(path.dirname(outcome.targetPath), { recursive: true });
+    const template = createDefaultConfigTemplate();
+    writeFileSync(outcome.targetPath, JSON.stringify(template, null, 2) + '\n', 'utf8');
+    console.log(`Created config file: ${outcome.targetPath}`);
+    console.log('Next steps:');
+    console.log(`  1. Edit "targets" and "auth.clients" in ${outcome.targetPath}`);
+    console.log(`  2. Validate: npx mcp-route-proxy config validate ${outcome.targetPath}`);
+    console.log('  3. Inspect:  npx mcp-route-proxy config show');
+    console.log(`  4. Start:    npx mcp-route-proxy -c ${outcome.targetPath}`);
+    return;
+  }
+
+  const { config, configPath, configSource } = outcome;
   const logger = createConsoleLogger();
+  if (configPath) {
+    logger.info(`Loaded config (${configSource}): ${configPath}`);
+  }
   const router = new TargetRouter(config, logger);
 
   let running: Awaited<ReturnType<typeof startProxyHttpServer>>;
@@ -94,8 +166,11 @@ async function main(): Promise<void> {
 
 main().catch((error) => {
   if (error instanceof CliArgumentError) {
-    console.error(`Error: ${error.message}\n`);
-    console.error(getHelpText());
+    console.error(`Error: ${error.message}`);
+    if (error.showHelp) {
+      console.error('');
+      console.error(getHelpText());
+    }
     process.exit(1);
   }
   console.error(

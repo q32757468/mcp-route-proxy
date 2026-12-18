@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import * as z from 'zod/v4';
 import type {
   DownstreamTargetConfig,
@@ -18,6 +19,8 @@ export const DEFAULT_OAUTH_TOKEN_TTL_SECONDS = 3600;
 export const MIN_SIGNING_SECRET_LENGTH = 16;
 export const CONFIG_SCHEMA_URL =
   'https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json';
+export const DEFAULT_CONFIG_FILENAME = 'mcp-route-proxy.config.json';
+export const DEFAULT_USER_CONFIG_DIRNAME = '.mcp-route-proxy';
 
 export const ROUTE_PARAM_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 export const TARGET_ID_REGEX = /^[^\s=]+$/;
@@ -358,10 +361,71 @@ export function validateOAuthClients(clients: OAuthClientConfig[]): OAuthClientC
   });
 }
 
-export function validateFinalProxyConfig(config: ProxyConfig): ProxyConfig {
-  if (config.targets.length === 0) {
+export function createDefaultConfigTemplate(): ProxyConfigFileInput {
+  return {
+    $schema: CONFIG_SCHEMA_URL,
+    host: DEFAULT_HOST,
+    port: DEFAULT_PORT,
+    mcpPath: DEFAULT_MCP_PATH,
+    stateless: false,
+    routeParamName: DEFAULT_ROUTE_PARAM,
+    routeParamDescription: DEFAULT_ROUTE_PARAM_DESCRIPTION,
+    allowedHosts: ['127.0.0.1', 'localhost'],
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    eagerConnect: false,
+    targets: [
+      {
+        id: 'prod',
+        url: 'http://127.0.0.1:4001/mcp'
+      },
+      {
+        id: 'staging',
+        url: 'http://127.0.0.1:4002/mcp'
+      }
+    ],
+    auth: {
+      enabled: true,
+      tokenPath: DEFAULT_OAUTH_TOKEN_PATH,
+      tokenTtlSeconds: DEFAULT_OAUTH_TOKEN_TTL_SECONDS,
+      signingSecret: randomBytes(24).toString('hex'),
+      clients: [
+        {
+          clientId: 'default-agent',
+          clientSecret: randomBytes(16).toString('hex'),
+          description: 'Default MCP client credentials'
+        }
+      ]
+    }
+  };
+}
+
+export function redactProxyConfigSecrets(config: ProxyConfig): Record<string, unknown> {
+  return {
+    ...config,
+    ...(config.auth
+      ? {
+          auth: {
+            ...config.auth,
+            ...(config.auth.signingSecret !== undefined
+              ? { signingSecret: '[REDACTED]' }
+              : {}),
+            clients: config.auth.clients.map((client) => ({
+              ...client,
+              clientSecret: '[REDACTED]'
+            }))
+          }
+        }
+      : {})
+  };
+}
+
+export function validateFinalProxyConfig(
+  config: ProxyConfig,
+  options: { allowEmptyTargets?: boolean } = {}
+): ProxyConfig {
+  if (!options.allowEmptyTargets && config.targets.length === 0) {
     throw new Error(
-      'At least one downstream target is required. Pass --target <id>=<url>, --targets <json>, or define "targets" in --config.'
+      'At least one downstream target is required. Pass --target <id>=<url>, --targets <json>, or define "targets" in a config file.'
     );
   }
 
