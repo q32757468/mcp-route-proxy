@@ -65,7 +65,7 @@ npx mcp-route-proxy -t alpha=http://127.0.0.1:4001/mcp -t beta=http://127.0.0.1:
 
 # Enable self-issued OAuth 2.0 client_credentials authentication via CLI
 npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp \
-  --oauth-client agent=super-secret-value
+  --oauth-client agent:super-secret-value
 
 # Custom port and route parameter name
 npx mcp-route-proxy -p 3200 --param target_id \

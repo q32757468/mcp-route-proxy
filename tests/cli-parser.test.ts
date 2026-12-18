@@ -281,6 +281,7 @@ describe('parseCliArgs', () => {
     expect(help).toContain('/health');
     expect(help).toContain('--config');
     expect(help).toContain('--oauth-client');
+    expect(help).toContain('--oauth-client agent:super-secret');
     expect(help).not.toContain('/sse');
     expect(help).not.toContain('--no-sse');
   });

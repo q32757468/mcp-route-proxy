@@ -87,7 +87,7 @@ Notes for Agents & Operators:
 Examples:
   npx mcp-route-proxy -c ./mcp-route-proxy.config.json
   npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp -t staging=http://127.0.0.1:4002/mcp
-  npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp --oauth-client agent=super-secret
+  npx mcp-route-proxy -t prod=http://127.0.0.1:4001/mcp --oauth-client agent:super-secret
   npx mcp-route-proxy -H 0.0.0.0 --allowed-hosts localhost,host.docker.internal -t a=http://127.0.0.1:4001/mcp
 `;
 }

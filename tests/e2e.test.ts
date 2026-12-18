@@ -712,6 +712,89 @@ describe('mcp-route-proxy end-to-end', () => {
     await expect(authzRes.json()).resolves.toMatchObject({
       error: 'unsupported_response_type'
     });
+
+    // Untrusted X-Forwarded-Host / X-Forwarded-Proto headers cannot spoof metadata or WWW-Authenticate
+    const spoofedMetaRes = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`, {
+      headers: {
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'https'
+      }
+    });
+    expect(spoofedMetaRes.status).toBe(200);
+    await expect(spoofedMetaRes.json()).resolves.toMatchObject({
+      issuer: baseUrl,
+      token_endpoint: `${baseUrl}/oauth/token`
+    });
+
+    const spoofedUnauthRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'https'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'initialize' })
+    });
+    expect(spoofedUnauthRes.status).toBe(401);
+    expect(spoofedUnauthRes.headers.get('www-authenticate')).toContain(
+      `resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`
+    );
+
+    // Duplicate form parameters alongside Basic auth are rejected as invalid_request
+    const dupCredsRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${Buffer.from('full-agent:super-secret:with-colon').toString('base64')}`,
+        'content-type': 'application/x-www-form-urlencoded'
+      },
+      body: 'grant_type=client_credentials&client_id=a&client_id=b'
+    });
+    expect(dupCredsRes.status).toBe(400);
+    await expect(dupCredsRes.json()).resolves.toMatchObject({
+      error: 'invalid_request'
+    });
+
+    // Resource indicator with fragment is rejected (RFC 8707)
+    const fragResourceRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${Buffer.from('full-agent:super-secret:with-colon').toString('base64')}`,
+        'content-type': 'application/x-www-form-urlencoded'
+      },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        resource: `${baseUrl}/mcp#frag`
+      })
+    });
+    expect(fragResourceRes.status).toBe(400);
+    await expect(fragResourceRes.json()).resolves.toMatchObject({
+      error: 'invalid_target'
+    });
+
+    // Token minted for a different resource is rejected at /mcp
+    const otherResourceTokenRes = await fetch(proxy.tokenUrl!, {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${Buffer.from('full-agent:super-secret:with-colon').toString('base64')}`,
+        'content-type': 'application/x-www-form-urlencoded'
+      },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        resource: 'http://other-service.example/mcp'
+      })
+    });
+    expect(otherResourceTokenRes.status).toBe(200);
+    const { access_token: otherResourceToken } =
+      (await otherResourceTokenRes.json()) as { access_token: string };
+    const wrongResourceMcpRes = await fetch(proxy.mcpUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${otherResourceToken}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'initialize' })
+    });
+    expect(wrongResourceMcpRes.status).toBe(401);
   });
 
   it('runs the compiled CLI binary via --config JSON file with OAuth enabled and serves real MCP requests', async () => {

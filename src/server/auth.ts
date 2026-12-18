@@ -4,6 +4,7 @@ import { getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import { checkResourceAllowed } from '@modelcontextprotocol/sdk/shared/auth-utils.js';
 import express, {
   type NextFunction,
   type Request,
@@ -63,20 +64,14 @@ function getSingleHeader(value: string | string[] | undefined): string | undefin
 }
 
 function resolveRequestOrigin(req: Request, fallbackOrigin?: string): string {
-  const forwardedProto = getSingleHeader(req.headers['x-forwarded-proto'])
-    ?.split(',')[0]
-    ?.trim()
-    .toLowerCase();
-  const protocol =
-    forwardedProto === 'http' || forwardedProto === 'https'
-      ? forwardedProto
-      : req.protocol === 'https'
-        ? 'https'
-        : 'http';
-
-  const host = getSingleHeader(req.headers['x-forwarded-host'])?.split(',')[0]?.trim() || req.get('host');
+  const protocol = req.protocol === 'https' ? 'https' : 'http';
+  const host = req.get('host')?.trim();
   if (host) {
-    return `${protocol}://${host}`;
+    try {
+      return new URL(`${protocol}://${host}`).origin;
+    } catch {
+      // Fall back to the server's bound origin if Host header is malformed.
+    }
   }
   return fallbackOrigin ?? 'http://127.0.0.1';
 }
@@ -292,6 +287,11 @@ export function createSelfIssuedOAuthController(
     return config.issuer ?? resolveRequestOrigin(req, getFallbackOrigin());
   };
 
+  const resolveResourceUrl = (req: Request, mcpPath: string): URL => {
+    const base = resolveIssuerUrl(req);
+    return new URL(`${base}${mcpPath}`);
+  };
+
   const installMetadataAndTokenRoutes = (app: express.Express, mcpPath: string): void => {
     const buildAuthorizationServerMetadata = (req: Request) => {
       const issuerUrl = resolveIssuerUrl(req);
@@ -310,10 +310,9 @@ export function createSelfIssuedOAuthController(
     };
 
     const buildProtectedResourceMetadata = (req: Request) => {
-      const origin = resolveRequestOrigin(req, getFallbackOrigin());
       const issuerUrl = resolveIssuerUrl(req);
       return {
-        resource: new URL(mcpPath, origin).href,
+        resource: resolveResourceUrl(req, mcpPath).href,
         authorization_servers: [issuerUrl],
         bearer_methods_supported: ['header'],
         ...(supportedScopes ? { scopes_supported: supportedScopes } : {})
@@ -359,6 +358,8 @@ export function createSelfIssuedOAuthController(
             : {};
 
         const authHeader = getSingleHeader(req.headers.authorization);
+        const hasBodyClientCreds =
+          body.client_id !== undefined || body.client_secret !== undefined;
         const bodyClientId =
           typeof body.client_id === 'string' ? body.client_id : undefined;
         const bodyClientSecret =
@@ -370,7 +371,7 @@ export function createSelfIssuedOAuthController(
 
         if (authHeader !== undefined) {
           usedBasicAuth = true;
-          if (bodyClientId !== undefined || bodyClientSecret !== undefined) {
+          if (hasBodyClientCreds) {
             sendOAuthError(
               res,
               400,
@@ -469,6 +470,15 @@ export function createSelfIssuedOAuthController(
               );
               return;
             }
+            if (parsedResource.hash) {
+              sendOAuthError(
+                res,
+                400,
+                'invalid_target',
+                'Resource indicator must not contain a URL fragment.'
+              );
+              return;
+            }
             resourceParam = body.resource.trim();
           } catch {
             sendOAuthError(res, 400, 'invalid_target', 'Resource indicator must be a valid URL.');
@@ -507,12 +517,27 @@ export function createSelfIssuedOAuthController(
 
   const createMcpAuthMiddleware = (mcpPath: string): RequestHandler => {
     return (req: Request, res: Response, next: NextFunction) => {
-      const origin = resolveRequestOrigin(req, getFallbackOrigin());
-      const resourceServerUrl = new URL(mcpPath, origin);
+      const resourceServerUrl = resolveResourceUrl(req, mcpPath);
       const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resourceServerUrl);
 
+      const requestScopedVerifier: OAuthTokenVerifier = {
+        async verifyAccessToken(token: string): Promise<AuthInfo> {
+          const authInfo = await verifier.verifyAccessToken(token);
+          if (
+            authInfo.resource &&
+            !checkResourceAllowed({
+              requestedResource: resourceServerUrl,
+              configuredResource: authInfo.resource
+            })
+          ) {
+            throw new InvalidTokenError('Token was not issued for this resource');
+          }
+          return authInfo;
+        }
+      };
+
       const middleware = requireBearerAuth({
-        verifier,
+        verifier: requestScopedVerifier,
         requiredScopes: config.requiredScopes ?? [],
         resourceMetadataUrl
       });
