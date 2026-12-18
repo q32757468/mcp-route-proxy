@@ -1,0 +1,42 @@
+{
+  "name": "mcp-mux",
+  "version": "0.1.0",
+  "description": "Unified MCP multiplexer/proxy server that routes tool calls to homogeneous MCP instances via an injected routing parameter",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "mcp-mux": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/cli.js",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mux",
+    "multiplexer",
+    "proxy",
+    "router"
+  ],
+  "author": "",
+  "license": "ISC",
+  "packageManager": "pnpm@12.29.0",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
