@@ -25,6 +25,14 @@
     "proxy",
     "router"
   ],
+  "homepage": "https://github.com/q32757468/mcp-route-proxy#readme",
+  "bugs": {
+    "url": "https://github.com/q32757468/mcp-route-proxy/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/q32757468/mcp-route-proxy.git"
+  },
   "author": "",
   "license": "ISC",
   "packageManager": "pnpm@12.29.0",
