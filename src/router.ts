@@ -10,7 +10,8 @@ import type {
   DownstreamClient,
   DownstreamTargetConfig,
   Logger,
-  ProxyConfig
+  ProxyConfig,
+  TargetRuntimeStatus
 } from './types.js';
 
 export type DownstreamConnector = (
@@ -53,11 +54,13 @@ function formatError(error: unknown): string {
 
 export class TargetRouter {
   private readonly targets = new Map<string, DownstreamTargetConfig>();
-  private readonly knownIds: ReadonlySet<string>;
+  private readonly knownIds = new Set<string>();
   private readonly clients = new Map<string, DownstreamClient>();
   private readonly inFlightConnects = new Map<string, Promise<DownstreamClient>>();
+  private readonly lastErrors = new Map<string, string>();
   private cachedTools: Tool[] | null = null;
   private inFlightToolsFetch: Promise<Tool[]> | null = null;
+  private toolsEpoch = 0;
 
   private readonly routeParamName: string;
   private readonly routeParamDescription: string;
@@ -77,8 +80,8 @@ export class TargetRouter {
   ) {
     for (const target of config.targets) {
       this.targets.set(target.id, target);
+      this.knownIds.add(target.id);
     }
-    this.knownIds = new Set(this.targets.keys());
     this.routeParamName = config.routeParamName;
     this.routeParamDescription = config.routeParamDescription;
     this.timeoutMs = config.timeoutMs;
@@ -91,15 +94,46 @@ export class TargetRouter {
     return Array.from(this.targets.keys());
   }
 
+  getTargetsConfig(): DownstreamTargetConfig[] {
+    return Array.from(this.targets.values()).map((target) => ({ ...target }));
+  }
+
+  getTarget(id: string): TargetRuntimeStatus | undefined {
+    const target = this.targets.get(id);
+    if (!target) {
+      return undefined;
+    }
+    const client = this.clients.get(id);
+    const lastError = this.lastErrors.get(id);
+    return {
+      id: target.id,
+      transportType: target.transportType,
+      url: target.url,
+      connected: Boolean(client && !client.isClosed()),
+      ...(lastError !== undefined ? { lastError } : {})
+    };
+  }
+
+  listTargets(): TargetRuntimeStatus[] {
+    return this.targetIds
+      .map((id) => this.getTarget(id))
+      .filter((item): item is TargetRuntimeStatus => item !== undefined);
+  }
+
   async initialize(): Promise<void> {
+    if (this.targets.size === 0) {
+      return;
+    }
+
     if (this.eagerConnect) {
+      const ids = this.targetIds;
       const results = await Promise.allSettled(
-        this.targetIds.map((id) => this.getOrConnectClient(id))
+        ids.map((id) => this.getOrConnectClient(id))
       );
       results.forEach((result, idx) => {
         if (result.status === 'rejected') {
           this.logger.warn(
-            `Downstream "${this.targetIds[idx]}" failed to connect eagerly: ${formatError(result.reason)}`
+            `Downstream "${ids[idx]}" failed to connect eagerly: ${formatError(result.reason)}`
           );
         }
       });
@@ -118,8 +152,15 @@ export class TargetRouter {
   }
 
   async getInjectedTools(): Promise<Tool[]> {
+    return this.getInjectedToolsInternal(true);
+  }
+
+  private async getInjectedToolsInternal(allowEpochRetry: boolean): Promise<Tool[]> {
     if (this.closed) {
       throw new Error('Router is closed');
+    }
+    if (this.targets.size === 0) {
+      return [];
     }
     if (this.cachedTools !== null) {
       return this.cachedTools;
@@ -128,16 +169,39 @@ export class TargetRouter {
       return this.inFlightToolsFetch;
     }
 
-    this.inFlightToolsFetch = this.fetchAndCacheTools().finally(() => {
-      this.inFlightToolsFetch = null;
+    const expectedEpoch = this.toolsEpoch;
+    let fetchPromise!: Promise<Tool[]>;
+    fetchPromise = this.fetchAndCacheTools(
+      expectedEpoch,
+      allowEpochRetry,
+      () => fetchPromise
+    ).finally(() => {
+      if (this.inFlightToolsFetch === fetchPromise) {
+        this.inFlightToolsFetch = null;
+      }
     });
-    return this.inFlightToolsFetch;
+    this.inFlightToolsFetch = fetchPromise;
+    return fetchPromise;
   }
 
-  private async fetchAndCacheTools(): Promise<Tool[]> {
+  private async fetchAndCacheTools(
+    expectedEpoch: number,
+    allowEpochRetry: boolean,
+    getSelfPromise: () => Promise<Tool[]>
+  ): Promise<Tool[]> {
+    const ids = this.targetIds;
+    if (ids.length === 0) {
+      return [];
+    }
+
     const errors: string[] = [];
 
-    for (const id of this.targetIds) {
+    for (const id of ids) {
+      const targetAtAttempt = this.targets.get(id);
+      if (!targetAtAttempt) {
+        continue;
+      }
+
       let client: DownstreamClient;
       try {
         client = await this.getOrConnectClient(id);
@@ -150,9 +214,16 @@ export class TargetRouter {
       try {
         rawTools = await client.listTools(this.timeoutMs);
       } catch (error) {
+        if (this.targets.get(id) === targetAtAttempt) {
+          this.lastErrors.set(id, formatError(error));
+        }
         await this.evictClient(id, client);
         errors.push(`${id}: ${formatError(error)}`);
         continue;
+      }
+
+      if (this.targets.get(id) === targetAtAttempt) {
+        this.lastErrors.delete(id);
       }
 
       const injected = injectRouteParam(
@@ -160,16 +231,165 @@ export class TargetRouter {
         this.routeParamName,
         this.routeParamDescription
       );
-      this.cachedTools = injected;
+      if (
+        this.targets.get(id) === targetAtAttempt &&
+        this.targets.size > 0 &&
+        this.cachedTools === null
+      ) {
+        this.cachedTools = injected;
+      }
       this.logger.info(
         `Loaded ${injected.length} tool(s) from downstream target "${id}" (injected required "${this.routeParamName}").`
       );
       return injected;
     }
 
+    if (this.targets.size === 0) {
+      return [];
+    }
+    if (this.cachedTools !== null) {
+      return this.cachedTools;
+    }
+    if (allowEpochRetry && this.toolsEpoch !== expectedEpoch) {
+      if (this.inFlightToolsFetch === getSelfPromise()) {
+        this.inFlightToolsFetch = null;
+      }
+      return this.getInjectedToolsInternal(false);
+    }
+
     throw new Error(
       `No downstream target is available to fetch tool definitions (${errors.join('; ')})`
     );
+  }
+
+  async upsertTarget(target: DownstreamTargetConfig): Promise<{
+    action: 'created' | 'unchanged' | 'updated';
+    toolsAvailabilityChanged: boolean;
+  }> {
+    if (this.closed) {
+      throw new Error('Router is closed');
+    }
+
+    const prevCount = this.targets.size;
+    const existing = this.targets.get(target.id);
+    if (
+      existing &&
+      existing.transportType === target.transportType &&
+      existing.url === target.url
+    ) {
+      return {
+        action: 'unchanged',
+        toolsAvailabilityChanged: false
+      };
+    }
+
+    this.targets.set(target.id, target);
+    this.knownIds.add(target.id);
+    this.lastErrors.delete(target.id);
+    this.inFlightConnects.delete(target.id);
+
+    const oldClient = this.clients.get(target.id);
+    if (oldClient) {
+      await this.evictClient(target.id, oldClient);
+    }
+
+    if (this.cachedTools === null) {
+      this.toolsEpoch += 1;
+      this.inFlightToolsFetch = null;
+    }
+
+    return {
+      action: existing ? 'updated' : 'created',
+      toolsAvailabilityChanged: prevCount === 0
+    };
+  }
+
+  async removeTarget(id: string): Promise<{
+    removed: boolean;
+    toolsAvailabilityChanged: boolean;
+  }> {
+    if (this.closed) {
+      throw new Error('Router is closed');
+    }
+
+    const existing = this.targets.get(id);
+    if (!existing) {
+      return {
+        removed: false,
+        toolsAvailabilityChanged: false
+      };
+    }
+
+    this.targets.delete(id);
+    this.knownIds.delete(id);
+    this.lastErrors.delete(id);
+    this.inFlightConnects.delete(id);
+
+    const oldClient = this.clients.get(id);
+    if (oldClient) {
+      await this.evictClient(id, oldClient);
+    }
+
+    let toolsAvailabilityChanged = false;
+    if (this.targets.size === 0) {
+      this.toolsEpoch += 1;
+      this.cachedTools = null;
+      this.inFlightToolsFetch = null;
+      toolsAvailabilityChanged = true;
+    } else if (this.cachedTools === null) {
+      this.toolsEpoch += 1;
+      this.inFlightToolsFetch = null;
+    }
+
+    return {
+      removed: true,
+      toolsAvailabilityChanged
+    };
+  }
+
+  async reconnectTarget(id: string): Promise<TargetRuntimeStatus> {
+    if (this.closed) {
+      throw new Error('Router is closed');
+    }
+
+    const target = this.targets.get(id);
+    if (!target) {
+      throw new Error(`Unknown downstream target "${id}"`);
+    }
+
+    this.inFlightConnects.delete(id);
+    this.lastErrors.delete(id);
+    const oldClient = this.clients.get(id);
+    if (oldClient) {
+      await this.evictClient(id, oldClient);
+    }
+
+    const client = await this.getOrConnectClient(id);
+    try {
+      const rawTools = await client.listTools(this.timeoutMs);
+      if (this.targets.get(id) === target) {
+        this.lastErrors.delete(id);
+        if (this.cachedTools === null && this.targets.size > 0) {
+          this.cachedTools = injectRouteParam(
+            rawTools,
+            this.routeParamName,
+            this.routeParamDescription
+          );
+        }
+      }
+    } catch (error) {
+      if (this.targets.get(id) === target) {
+        this.lastErrors.set(id, formatError(error));
+      }
+      await this.evictClient(id, client);
+      throw error;
+    }
+
+    const status = this.getTarget(id);
+    if (!status) {
+      throw new Error(`Downstream target "${id}" was removed during reconnect`);
+    }
+    return status;
   }
 
   async routeToolCall(toolName: string, rawArgs: unknown): Promise<CallToolResult> {
@@ -183,6 +403,7 @@ export class TargetRouter {
     }
 
     const { instanceId, forwardArgs } = extracted;
+    const targetAtCall = this.targets.get(instanceId);
 
     let client: DownstreamClient;
     try {
@@ -200,14 +421,32 @@ export class TargetRouter {
     }
 
     try {
-      return await client.callTool(toolName, forwardArgs, this.timeoutMs);
+      const result = await client.callTool(toolName, forwardArgs, this.timeoutMs);
+      if (this.targets.get(instanceId) === targetAtCall) {
+        this.lastErrors.delete(instanceId);
+      }
+      return result;
     } catch (error) {
-      if (client.isClosed() || isSessionExpiredOrClosedError(error)) {
+      if (
+        (client.isClosed() || isSessionExpiredOrClosedError(error)) &&
+        this.targets.get(instanceId) === targetAtCall
+      ) {
         await this.evictClient(instanceId, client);
         try {
           const freshClient = await this.getOrConnectClient(instanceId);
-          return await freshClient.callTool(toolName, forwardArgs, this.timeoutMs);
+          const retryResult = await freshClient.callTool(
+            toolName,
+            forwardArgs,
+            this.timeoutMs
+          );
+          if (this.targets.get(instanceId) === targetAtCall) {
+            this.lastErrors.delete(instanceId);
+          }
+          return retryResult;
         } catch (retryError) {
+          if (this.targets.get(instanceId) === targetAtCall) {
+            this.lastErrors.set(instanceId, formatError(retryError));
+          }
           return {
             isError: true,
             content: [
@@ -218,6 +457,10 @@ export class TargetRouter {
             ]
           };
         }
+      }
+
+      if (this.targets.get(instanceId) === targetAtCall) {
+        this.lastErrors.set(instanceId, formatError(error));
       }
 
       return {
@@ -237,6 +480,11 @@ export class TargetRouter {
       throw new Error('Router is closed');
     }
 
+    const target = this.targets.get(id);
+    if (!target) {
+      throw new Error(`Unknown downstream target "${id}"`);
+    }
+
     const existing = this.clients.get(id);
     if (existing && !existing.isClosed()) {
       return existing;
@@ -250,22 +498,32 @@ export class TargetRouter {
       return pending;
     }
 
-    const target = this.targets.get(id);
-    if (!target) {
-      throw new Error(`Unknown downstream target "${id}"`);
-    }
-
     const connectPromise = this.connector(target, this.timeoutMs)
-      .then((client) => {
-        if (this.closed) {
-          void client.close();
-          throw new Error('Router closed during connection');
+      .then(
+        (client) => {
+          if (this.closed || this.targets.get(id) !== target) {
+            void client.close().catch(() => {});
+            throw new Error(
+              this.closed
+                ? 'Router closed during connection'
+                : `Downstream target "${id}" was removed or updated during connection`
+            );
+          }
+          this.lastErrors.delete(id);
+          this.clients.set(id, client);
+          return client;
+        },
+        (error) => {
+          if (!this.closed && this.targets.get(id) === target) {
+            this.lastErrors.set(id, formatError(error));
+          }
+          throw error;
         }
-        this.clients.set(id, client);
-        return client;
-      })
+      )
       .finally(() => {
-        this.inFlightConnects.delete(id);
+        if (this.inFlightConnects.get(id) === connectPromise) {
+          this.inFlightConnects.delete(id);
+        }
       });
 
     this.inFlightConnects.set(id, connectPromise);
@@ -281,6 +539,8 @@ export class TargetRouter {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.inFlightConnects.clear();
+    this.lastErrors.clear();
     const toClose = Array.from(this.clients.values());
     this.clients.clear();
     await Promise.allSettled(toClose.map((client) => client.close()));

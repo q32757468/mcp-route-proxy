@@ -2,8 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import type * as z from 'zod/v4';
 import {
+  API_TARGETS_PATH,
   CONFIG_SCHEMA_URL,
   DEFAULT_CONFIG_FILENAME,
   DEFAULT_HOST,
@@ -13,8 +13,10 @@ import {
   DEFAULT_PORT,
   DEFAULT_ROUTE_PARAM,
   DEFAULT_ROUTE_PARAM_DESCRIPTION,
+  DEFAULT_TARGETS_FILENAME,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_USER_CONFIG_DIRNAME,
+  formatZodIssues,
   normalizeEndpointPath,
   normalizeTargetList,
   OAUTH_CLIENT_ID_REGEX,
@@ -22,6 +24,7 @@ import {
   ProxyConfigFileSchema,
   ROUTE_PARAM_REGEX,
   TARGET_ID_REGEX,
+  TARGETS_SCHEMA_URL,
   TargetEntrySchema,
   TargetsRecordSchema,
   validateFinalProxyConfig,
@@ -32,7 +35,8 @@ import type {
   DownstreamTargetConfig,
   OAuthAuthConfig,
   OAuthClientConfig,
-  ProxyConfig
+  ProxyConfig,
+  TargetsMode
 } from './types.js';
 
 export {
@@ -56,14 +60,16 @@ optional self-issued OAuth 2.0 (client_credentials) authentication.
 Commands:
   mcp-route-proxy [options]                    Start the MCP proxy server
   mcp-route-proxy init-config [path] [--force] Generate a default JSON config file
-                                               (default: ./${DEFAULT_CONFIG_FILENAME})
+                                               (default: ~/${DEFAULT_USER_CONFIG_DIRNAME}/${DEFAULT_CONFIG_FILENAME})
   mcp-route-proxy config path [-c <path>]      Print resolved config file path
   mcp-route-proxy config show [options]        Print effective merged config (JSON, secrets redacted)
-  mcp-route-proxy config schema                Print full JSON Schema to stdout
+  mcp-route-proxy config schema                Print full main config JSON Schema to stdout
+  mcp-route-proxy config targets-schema        Print dynamic targets JSON Schema to stdout
   mcp-route-proxy config validate [path]       Validate a JSON config file
 
 Options:
   -c, --config <path>            Path to JSON config file (overrides automatic discovery)
+      --targets-file <path>      Path to standalone dynamic targets JSON file
   -t, --target <id=url>          Downstream Streamable HTTP target mapping (repeatable; <id> has no spaces or "=")
       --targets <json>           JSON object ({"id":"url"}) or array ([{"id":"...","url":"..."}])
   -p, --port <number>            HTTP listen port (default: ${DEFAULT_PORT})
@@ -93,10 +99,16 @@ Config Discovery & Precedence:
   3. ./${DEFAULT_CONFIG_FILENAME} (current working directory)
   4. ~/${DEFAULT_USER_CONFIG_DIRNAME}/${DEFAULT_CONFIG_FILENAME} (user home directory)
   Overrides: defaults < config file < MCP_ROUTE_PROXY_* env vars < CLI options.
-  JSON Schema: ${CONFIG_SCHEMA_URL}
+  Dynamic targets store (when no static targets are configured):
+    --targets-file > MCP_ROUTE_PROXY_TARGETS_FILE > config.targetsFile >
+    <config-dir>/${DEFAULT_TARGETS_FILENAME} > ~/${DEFAULT_USER_CONFIG_DIRNAME}/${DEFAULT_TARGETS_FILENAME}.
+  JSON Schemas:
+    Config:  ${CONFIG_SCHEMA_URL}
+    Targets: ${TARGETS_SCHEMA_URL}
 
 Environment Variables (optional overrides):
-  MCP_ROUTE_PROXY_CONFIG, MCP_ROUTE_PROXY_HOST, MCP_ROUTE_PROXY_PORT,
+  MCP_ROUTE_PROXY_CONFIG, MCP_ROUTE_PROXY_TARGETS_FILE,
+  MCP_ROUTE_PROXY_HOST, MCP_ROUTE_PROXY_PORT,
   MCP_ROUTE_PROXY_PATH, MCP_ROUTE_PROXY_STATELESS, MCP_ROUTE_PROXY_PARAM,
   MCP_ROUTE_PROXY_PARAM_DESCRIPTION, MCP_ROUTE_PROXY_ALLOWED_HOSTS,
   MCP_ROUTE_PROXY_TIMEOUT, MCP_ROUTE_PROXY_EAGER, MCP_ROUTE_PROXY_TARGETS,
@@ -107,6 +119,7 @@ Environment Variables (optional overrides):
 
 Endpoints (once listening):
   Streamable HTTP:               http://<host>:<port>${DEFAULT_MCP_PATH} (POST/GET/DELETE; override with --path)
+  Targets Management API:        http://<host>:<port>${API_TARGETS_PATH} (GET/POST/PUT/DELETE)
   OAuth Token (when enabled):    POST http://<host>:<port>${DEFAULT_OAUTH_TOKEN_PATH} (grant_type=client_credentials)
   Health check:                  GET http://<host>:<port>/health
 
@@ -146,15 +159,20 @@ export type CliParseOutcome =
       resolvedPath?: string;
       source: ConfigSource;
       effectiveConfig: ProxyConfig;
+      targetsMode: TargetsMode;
+      targetsFile?: string;
       showSecrets: boolean;
     }
   | { kind: 'config-schema' }
+  | { kind: 'config-targets-schema' }
   | { kind: 'config-validate'; filePath: string; config: ProxyConfig }
   | {
       kind: 'run';
       config: ProxyConfig;
       configPath?: string;
       configSource: ConfigSource;
+      targetsMode: TargetsMode;
+      targetsFile?: string;
     };
 
 export interface ParseCliOptions {
@@ -171,6 +189,7 @@ interface ResolvedConfigLocation {
 
 const SERVER_PARSE_OPTIONS = {
   config: { type: 'string', short: 'c' },
+  'targets-file': { type: 'string' },
   target: { type: 'string', short: 't', multiple: true },
   targets: { type: 'string' },
   port: { type: 'string', short: 'p' },
@@ -192,15 +211,6 @@ const SERVER_PARSE_OPTIONS = {
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean', short: 'v' }
 } as const;
-
-function formatZodIssues(issues: z.core.$ZodIssue[]): string {
-  return issues
-    .map((issue) => {
-      const pathStr = issue.path.length > 0 ? issue.path.join('.') : '<root>';
-      return `${pathStr}: ${issue.message}`;
-    })
-    .join('; ');
-}
 
 function expandHomePath(rawPath: string, homeDir: string): string {
   if (rawPath === '~') {
@@ -267,6 +277,52 @@ function resolveConfigLocation(params: {
     resolvedPath: undefined,
     source: 'none',
     searchedPaths
+  };
+}
+
+function resolveTargetsFileLocation(params: {
+  cliTargetsFile?: string;
+  fileTargetsFile?: string;
+  configPath?: string;
+  cwd: string;
+  homeDir: string;
+  env: NodeJS.ProcessEnv;
+}): { resolvedTargetsFile: string; explicitTargetsFile?: string } {
+  const { cliTargetsFile, fileTargetsFile, configPath, cwd, homeDir, env } = params;
+
+  if (cliTargetsFile !== undefined) {
+    const trimmed = cliTargetsFile.trim();
+    if (!trimmed) {
+      throw new CliArgumentError('--targets-file must not be empty.');
+    }
+    const resolved = resolveUserPath(trimmed, cwd, homeDir);
+    return { resolvedTargetsFile: resolved, explicitTargetsFile: resolved };
+  }
+
+  const envTargetsFile = env.MCP_ROUTE_PROXY_TARGETS_FILE?.trim();
+  if (envTargetsFile) {
+    const resolved = resolveUserPath(envTargetsFile, cwd, homeDir);
+    return { resolvedTargetsFile: resolved, explicitTargetsFile: resolved };
+  }
+
+  if (fileTargetsFile !== undefined) {
+    const baseDir = configPath ? path.dirname(configPath) : cwd;
+    const resolved = resolveUserPath(fileTargetsFile, baseDir, homeDir);
+    return { resolvedTargetsFile: resolved, explicitTargetsFile: resolved };
+  }
+
+  if (configPath) {
+    return {
+      resolvedTargetsFile: path.join(path.dirname(configPath), DEFAULT_TARGETS_FILENAME)
+    };
+  }
+
+  return {
+    resolvedTargetsFile: path.join(
+      homeDir,
+      DEFAULT_USER_CONFIG_DIRNAME,
+      DEFAULT_TARGETS_FILENAME
+    )
   };
 }
 
@@ -468,10 +524,16 @@ function parsePositiveInt(value: string, flagName: string, max?: number): number
 function buildEffectiveConfig(params: {
   values: Record<string, string | boolean | Array<string | boolean> | undefined>;
   fileConfig?: ParsedProxyConfigFile;
+  configPath?: string;
+  cwd: string;
+  homeDir: string;
   env: NodeJS.ProcessEnv;
-  allowEmptyTargets: boolean;
-}): ProxyConfig {
-  const { values, fileConfig, env, allowEmptyTargets } = params;
+}): {
+  config: ProxyConfig;
+  targetsMode: TargetsMode;
+  targetsFile?: string;
+} {
+  const { values, fileConfig, configPath, cwd, homeDir, env } = params;
 
   const hasCliTargets =
     typeof values.targets === 'string' ||
@@ -696,23 +758,42 @@ function buildEffectiveConfig(params: {
     };
   }
 
+  const targetsFileLocation = resolveTargetsFileLocation({
+    cliTargetsFile:
+      typeof values['targets-file'] === 'string' ? values['targets-file'] : undefined,
+    fileTargetsFile: fileConfig?.targetsFile,
+    configPath,
+    cwd,
+    homeDir,
+    env
+  });
+
   try {
-    return validateFinalProxyConfig(
-      {
-        host,
-        port,
-        mcpPath,
-        stateless,
-        routeParamName,
-        routeParamDescription,
-        allowedHosts: allowedHosts && allowedHosts.length > 0 ? allowedHosts : undefined,
-        timeoutMs,
-        eagerConnect,
-        targets: targetList,
-        ...(auth ? { auth } : {})
-      },
-      { allowEmptyTargets }
-    );
+    const validatedConfig = validateFinalProxyConfig({
+      host,
+      port,
+      mcpPath,
+      stateless,
+      routeParamName,
+      routeParamDescription,
+      allowedHosts: allowedHosts && allowedHosts.length > 0 ? allowedHosts : undefined,
+      timeoutMs,
+      eagerConnect,
+      ...(targetsFileLocation.explicitTargetsFile !== undefined
+        ? { targetsFile: targetsFileLocation.explicitTargetsFile }
+        : {}),
+      targets: targetList,
+      ...(auth ? { auth } : {})
+    });
+    const targetsMode: TargetsMode =
+      validatedConfig.targets.length > 0 ? 'static' : 'dynamic';
+    return {
+      config: validatedConfig,
+      targetsMode,
+      ...(targetsMode === 'dynamic'
+        ? { targetsFile: targetsFileLocation.resolvedTargetsFile }
+        : {})
+    };
   } catch (error) {
     throw new CliArgumentError(error instanceof Error ? error.message : String(error), {
       showHelp: false
@@ -753,10 +834,12 @@ function parseInitConfigArgs(
     );
   }
 
+  const envConfigPath = env.MCP_ROUTE_PROXY_CONFIG?.trim();
   const rawTarget =
     parsed.positionals[0] ??
-    env.MCP_ROUTE_PROXY_CONFIG?.trim() ??
-    DEFAULT_CONFIG_FILENAME;
+    (envConfigPath && envConfigPath.length > 0
+      ? envConfigPath
+      : path.join(homeDir, DEFAULT_USER_CONFIG_DIRNAME, DEFAULT_CONFIG_FILENAME));
 
   return {
     kind: 'init-config',
@@ -798,6 +881,28 @@ function parseConfigSubcommandArgs(
       return { kind: 'help' };
     }
     return { kind: 'config-schema' };
+  }
+
+  if (subcommand === 'targets-schema') {
+    let parsed: ReturnType<typeof parseArgs>;
+    try {
+      parsed = parseArgs({
+        args: rest,
+        strict: true,
+        allowPositionals: false,
+        options: {
+          help: { type: 'boolean', short: 'h' }
+        }
+      });
+    } catch (error) {
+      throw new CliArgumentError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+    if (parsed.values.help) {
+      return { kind: 'help' };
+    }
+    return { kind: 'config-targets-schema' };
   }
 
   if (subcommand === 'path') {
@@ -884,9 +989,11 @@ function parseConfigSubcommandArgs(
       validatedConfig = buildEffectiveConfig({
         values: {},
         fileConfig,
-        env: {},
-        allowEmptyTargets: false
-      });
+        configPath: location.resolvedPath,
+        cwd,
+        homeDir,
+        env: {}
+      }).config;
     } catch (error) {
       throw new CliArgumentError(
         `Invalid config file "${location.resolvedPath}": ${error instanceof Error ? error.message : String(error)}`,
@@ -933,24 +1040,28 @@ function parseConfigSubcommandArgs(
       ? loadConfigFile(location.resolvedPath)
       : undefined;
 
-    const effectiveConfig = buildEffectiveConfig({
+    const effective = buildEffectiveConfig({
       values: parsed.values,
       fileConfig,
-      env,
-      allowEmptyTargets: true
+      configPath: location.resolvedPath,
+      cwd,
+      homeDir,
+      env
     });
 
     return {
       kind: 'config-show',
       resolvedPath: location.resolvedPath,
       source: location.source,
-      effectiveConfig,
+      effectiveConfig: effective.config,
+      targetsMode: effective.targetsMode,
+      ...(effective.targetsFile ? { targetsFile: effective.targetsFile } : {}),
       showSecrets: parsed.values['show-secrets'] === true
     };
   }
 
   throw new CliArgumentError(
-    `Unknown config subcommand "${subcommand}". Use: path, show, schema, validate.`
+    `Unknown config subcommand "${subcommand}". Use: path, show, schema, targets-schema, validate.`
   );
 }
 
@@ -1003,17 +1114,21 @@ export function parseCliArgs(
     ? loadConfigFile(location.resolvedPath)
     : undefined;
 
-  const finalConfig = buildEffectiveConfig({
+  const effective = buildEffectiveConfig({
     values,
     fileConfig,
-    env,
-    allowEmptyTargets: false
+    configPath: location.resolvedPath,
+    cwd,
+    homeDir,
+    env
   });
 
   return {
     kind: 'run',
-    config: finalConfig,
+    config: effective.config,
     ...(location.resolvedPath ? { configPath: location.resolvedPath } : {}),
-    configSource: location.source
+    configSource: location.source,
+    targetsMode: effective.targetsMode,
+    ...(effective.targetsFile ? { targetsFile: effective.targetsFile } : {})
   };
 }

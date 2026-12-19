@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.targets.schema.json",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "Optional JSON Schema URI for editor validation and agent comprehension.",
+      "type": "string"
+    },
+    "targets": {
+      "default": [],
+      "description": "Persisted dynamic downstream homogeneous MCP Streamable HTTP targets.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s=]+$",
+            "description": "Unique instance ID passed via the injected routing parameter (must not contain whitespace or \"=\")."
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https?:\\/\\/",
+            "description": "Downstream MCP Streamable HTTP endpoint URL (http:// or https://)."
+          }
+        },
+        "required": [
+          "id",
+          "url"
+        ],
+        "additionalProperties": false,
+        "description": "Downstream homogeneous MCP Streamable HTTP target."
+      }
+    }
+  },
+  "additionalProperties": false,
+  "title": "mcp-route-proxy targets configuration",
+  "description": "Standalone persistent targets configuration for mcp-route-proxy dynamic target management (/api/targets)."
+}

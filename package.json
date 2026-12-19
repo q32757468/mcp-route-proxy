@@ -11,6 +11,7 @@
   "files": [
     "dist",
     "mcp-route-proxy.schema.json",
+    "mcp-route-proxy.targets.schema.json",
     "mcp-route-proxy.example.json"
   ],
   "scripts": {

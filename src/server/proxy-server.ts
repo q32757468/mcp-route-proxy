@@ -23,7 +23,9 @@ export function createProxyMcpServer(
     },
     {
       capabilities: {
-        tools: {}
+        tools: {
+          listChanged: true
+        }
       }
     }
   );

@@ -5,10 +5,12 @@ import { CliArgumentError, getHelpText, parseCliArgs } from './cli-parser.js';
 import {
   createDefaultConfigTemplate,
   generateConfigJsonSchema,
+  generateTargetsJsonSchema,
   redactProxyConfigSecrets
 } from './config-schema.js';
 import { TargetRouter } from './router.js';
 import { startProxyHttpServer } from './server/http-server.js';
+import { TargetStore } from './target-store.js';
 import type { Logger } from './types.js';
 
 function createConsoleLogger(): Logger {
@@ -47,6 +49,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (outcome.kind === 'config-targets-schema') {
+    console.log(JSON.stringify(generateTargetsJsonSchema(), null, 2));
+    return;
+  }
+
   if (outcome.kind === 'config-path') {
     if (outcome.resolvedPath) {
       console.log(outcome.resolvedPath);
@@ -67,6 +74,8 @@ async function main(): Promise<void> {
         {
           configPath: outcome.resolvedPath ?? null,
           configSource: outcome.source,
+          targetsMode: outcome.targetsMode,
+          targetsFile: outcome.targetsFile ?? null,
           effectiveConfig
         },
         null,
@@ -98,24 +107,42 @@ async function main(): Promise<void> {
     writeFileSync(outcome.targetPath, JSON.stringify(template, null, 2) + '\n', 'utf8');
     console.log(`Created config file: ${outcome.targetPath}`);
     console.log('Next steps:');
-    console.log(`  1. Edit "targets" and "auth.clients" in ${outcome.targetPath}`);
+    console.log(`  1. Edit "auth.clients" (or optional static "targets") in ${outcome.targetPath}`);
     console.log(`  2. Validate: npx mcp-route-proxy config validate ${outcome.targetPath}`);
     console.log('  3. Inspect:  npx mcp-route-proxy config show');
-    console.log(`  4. Start:    npx mcp-route-proxy -c ${outcome.targetPath}`);
+    console.log('  4. Start:    npx mcp-route-proxy (then manage targets via /api/targets)');
     return;
   }
 
-  const { config, configPath, configSource } = outcome;
+  const { config, configPath, configSource, targetsMode, targetsFile } = outcome;
   const logger = createConsoleLogger();
   if (configPath) {
     logger.info(`Loaded config (${configSource}): ${configPath}`);
   }
-  const router = new TargetRouter(config, logger);
+
+  let targetStore: TargetStore | undefined;
+  let runtimeConfig = config;
+  if (targetsMode === 'dynamic' && targetsFile) {
+    targetStore = new TargetStore(targetsFile);
+    const persistedTargets = await targetStore.load();
+    runtimeConfig = {
+      ...config,
+      targets: persistedTargets
+    };
+    logger.info(`Targets mode: dynamic (${targetsFile})`);
+  } else {
+    logger.info('Targets mode: static');
+  }
+
+  const router = new TargetRouter(runtimeConfig, logger);
 
   let running: Awaited<ReturnType<typeof startProxyHttpServer>>;
   try {
     await router.initialize();
-    running = await startProxyHttpServer(config, router, logger);
+    running = await startProxyHttpServer(runtimeConfig, router, logger, {
+      targetsMode,
+      ...(targetStore ? { targetStore } : {})
+    });
   } catch (error) {
     await router.close().catch(() => {});
     throw error;
@@ -123,19 +150,22 @@ async function main(): Promise<void> {
 
   logger.info(`Listening on http://${running.host}:${running.port}`);
   logger.info(
-    `Streamable HTTP endpoint: ${running.mcpUrl} (${config.stateless ? 'stateless' : 'stateful'})`
+    `Streamable HTTP endpoint: ${running.mcpUrl} (${runtimeConfig.stateless ? 'stateless' : 'stateful'})`
   );
-  if (running.tokenUrl && config.auth) {
+  logger.info(`Targets management API: ${running.apiTargetsUrl}`);
+  if (running.tokenUrl && runtimeConfig.auth) {
     logger.info(
-      `OAuth 2.0 client_credentials token endpoint: ${running.tokenUrl} (${config.auth.clients.length} client(s), ttl=${config.auth.tokenTtlSeconds}s)`
+      `OAuth 2.0 client_credentials token endpoint: ${running.tokenUrl} (${runtimeConfig.auth.clients.length} client(s), ttl=${runtimeConfig.auth.tokenTtlSeconds}s)`
     );
   }
   logger.info(`Health check endpoint: ${running.healthUrl}`);
-  logger.info(`Injected required route param: ${config.routeParamName}`);
+  logger.info(`Injected required route param: ${runtimeConfig.routeParamName}`);
   logger.info(
-    `Configured targets (${config.targets.length}): ${config.targets
-      .map((t) => `${t.id}=${t.url}`)
-      .join(', ')}`
+    `Configured targets (${runtimeConfig.targets.length}): ${
+      runtimeConfig.targets.length > 0
+        ? runtimeConfig.targets.map((t) => `${t.id}=${t.url}`).join(', ')
+        : '(none)'
+    }`
   );
 
   let shuttingDown = false;

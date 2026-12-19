@@ -19,13 +19,31 @@ export const DEFAULT_OAUTH_TOKEN_TTL_SECONDS = 3600;
 export const MIN_SIGNING_SECRET_LENGTH = 16;
 export const CONFIG_SCHEMA_URL =
   'https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json';
+export const TARGETS_SCHEMA_URL =
+  'https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.targets.schema.json';
 export const DEFAULT_CONFIG_FILENAME = 'mcp-route-proxy.config.json';
+export const DEFAULT_TARGETS_FILENAME = 'targets.json';
 export const DEFAULT_USER_CONFIG_DIRNAME = '.mcp-route-proxy';
 
 export const ROUTE_PARAM_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 export const TARGET_ID_REGEX = /^[^\s=]+$/;
 export const OAUTH_CLIENT_ID_REGEX = /^[^:\s]+$/;
 export const HEALTH_PATH = '/health';
+export const API_PREFIX = '/api';
+export const API_TARGETS_PATH = '/api/targets';
+
+export function formatZodIssues(issues: z.core.$ZodIssue[]): string {
+  return issues
+    .map((issue) => {
+      const pathStr = issue.path.length > 0 ? issue.path.join('.') : '<root>';
+      return `${pathStr}: ${issue.message}`;
+    })
+    .join('; ');
+}
+
+export function isReservedApiPath(endpointPath: string): boolean {
+  return endpointPath === API_PREFIX || endpointPath.startsWith(`${API_PREFIX}/`);
+}
 
 export function validateHttpUrl(rawUrl: string, label: string): string {
   let parsed: URL;
@@ -169,6 +187,7 @@ export const TargetEntrySchema = z
       ),
     url: z
       .string()
+      .trim()
       .url()
       .regex(/^https?:\/\//i, 'Target URL must use http:// or https://')
       .describe('Downstream MCP Streamable HTTP endpoint URL (http:// or https://).')
@@ -183,10 +202,42 @@ export const TargetsRecordSchema = z
       .regex(TARGET_ID_REGEX, 'Target ID cannot contain whitespace or "="'),
     z
       .string()
+      .trim()
       .url()
       .regex(/^https?:\/\//i, 'Target URL must use http:// or https://')
   )
   .describe('Mapping from downstream target ID to its Streamable HTTP URL.');
+
+export const UpdateTargetBodySchema = z
+  .strictObject({
+    url: z
+      .string()
+      .trim()
+      .url()
+      .regex(/^https?:\/\//i, 'Target URL must use http:// or https://')
+      .describe('Downstream MCP Streamable HTTP endpoint URL (http:// or https://).')
+  })
+  .describe('Request payload for updating an existing downstream MCP target URL.');
+
+export const TargetsFileSchema = z
+  .strictObject({
+    $schema: z
+      .string()
+      .optional()
+      .describe('Optional JSON Schema URI for editor validation and agent comprehension.'),
+    targets: z
+      .array(TargetEntrySchema)
+      .default([])
+      .describe('Persisted dynamic downstream homogeneous MCP Streamable HTTP targets.')
+  })
+  .meta({
+    title: 'mcp-route-proxy targets configuration',
+    description:
+      'Standalone persistent targets configuration for mcp-route-proxy dynamic target management (/api/targets).'
+  });
+
+export type TargetsFileInput = z.input<typeof TargetsFileSchema>;
+export type ParsedTargetsFile = z.output<typeof TargetsFileSchema>;
 
 export const ProxyConfigFileSchema = z
   .strictObject({
@@ -255,11 +306,19 @@ export const ProxyConfigFileSchema = z
       .describe(
         'When true, connects to all downstream targets eagerly at startup instead of lazily on first request.'
       ),
+    targetsFile: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        'Optional path to the standalone JSON file storing dynamic downstream targets (defaults to targets.json in the config file directory, or ~/.mcp-route-proxy/targets.json).'
+      ),
     targets: z
       .union([z.array(TargetEntrySchema), TargetsRecordSchema])
       .optional()
       .describe(
-        'Downstream homogeneous MCP Streamable HTTP targets (array of {id, url} or object map {"id": "url"}). Required unless supplied via CLI --target/--targets.'
+        'Optional static downstream homogeneous MCP Streamable HTTP targets (array of {id, url} or object map {"id": "url"}). When non-empty, static mode takes precedence over the dynamic targets file.'
       ),
     auth: OAuthAuthFileSchema.optional()
   })
@@ -288,6 +347,45 @@ export function generateConfigJsonSchema(
     ...(typeof $schema === 'string' ? { $schema } : {}),
     $id: schemaId,
     ...rest
+  };
+}
+
+export function generateTargetsJsonSchema(
+  schemaId: string | undefined = TARGETS_SCHEMA_URL
+): Record<string, unknown> {
+  const jsonSchema = z.toJSONSchema(TargetsFileSchema, {
+    io: 'input'
+  }) as Record<string, unknown>;
+
+  if (!schemaId) {
+    return jsonSchema;
+  }
+
+  const { $schema, ...rest } = jsonSchema;
+  return {
+    ...(typeof $schema === 'string' ? { $schema } : {}),
+    $id: schemaId,
+    ...rest
+  };
+}
+
+export function generateTargetsApiSchemas(): {
+  targetsFile: Record<string, unknown>;
+  requests: {
+    createOrUpsert: Record<string, unknown>;
+    update: Record<string, unknown>;
+  };
+} {
+  return {
+    targetsFile: generateTargetsJsonSchema(),
+    requests: {
+      createOrUpsert: z.toJSONSchema(TargetEntrySchema, {
+        io: 'input'
+      }) as Record<string, unknown>,
+      update: z.toJSONSchema(UpdateTargetBodySchema, {
+        io: 'input'
+      }) as Record<string, unknown>
+    }
   };
 }
 
@@ -373,16 +471,6 @@ export function createDefaultConfigTemplate(): ProxyConfigFileInput {
     allowedHosts: ['127.0.0.1', 'localhost'],
     timeoutMs: DEFAULT_TIMEOUT_MS,
     eagerConnect: false,
-    targets: [
-      {
-        id: 'prod',
-        url: 'http://127.0.0.1:4001/mcp'
-      },
-      {
-        id: 'staging',
-        url: 'http://127.0.0.1:4002/mcp'
-      }
-    ],
     auth: {
       enabled: true,
       tokenPath: DEFAULT_OAUTH_TOKEN_PATH,
@@ -419,27 +507,27 @@ export function redactProxyConfigSecrets(config: ProxyConfig): Record<string, un
   };
 }
 
-export function validateFinalProxyConfig(
-  config: ProxyConfig,
-  options: { allowEmptyTargets?: boolean } = {}
-): ProxyConfig {
-  if (!options.allowEmptyTargets && config.targets.length === 0) {
-    throw new Error(
-      'At least one downstream target is required. Pass --target <id>=<url>, --targets <json>, or define "targets" in a config file.'
-    );
-  }
-
+export function validateFinalProxyConfig(config: ProxyConfig): ProxyConfig {
   const mcpPath = normalizeEndpointPath(config.mcpPath, 'mcpPath');
   if (mcpPath === HEALTH_PATH) {
     throw new Error(`mcpPath cannot be "${HEALTH_PATH}" (reserved for health check).`);
+  }
+  if (isReservedApiPath(mcpPath)) {
+    throw new Error(
+      `mcpPath cannot be "${mcpPath}" (reserved for management API under ${API_PREFIX}).`
+    );
   }
 
   let auth: OAuthAuthConfig | undefined;
   if (config.auth) {
     const tokenPath = normalizeEndpointPath(config.auth.tokenPath, 'auth.tokenPath');
-    if (tokenPath === mcpPath || tokenPath === HEALTH_PATH) {
+    if (
+      tokenPath === mcpPath ||
+      tokenPath === HEALTH_PATH ||
+      isReservedApiPath(tokenPath)
+    ) {
       throw new Error(
-        `OAuth tokenPath "${tokenPath}" collides with reserved path (${mcpPath} or ${HEALTH_PATH}).`
+        `OAuth tokenPath "${tokenPath}" collides with reserved path (${mcpPath}, ${HEALTH_PATH}, or ${API_PREFIX}/*).`
       );
     }
     if (

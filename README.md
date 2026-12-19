@@ -5,8 +5,9 @@ Unified MCP multiplexer/proxy server that converges multiple homogeneous Streama
 ## Features
 
 - **Single unified Streamable HTTP MCP entry point**: Exposes one fixed HTTP URL (`/mcp`, stateful by default or `--stateless`) while forwarding tools to multiple downstream Streamable HTTP MCP instances.
+- **Dynamic target management & persistence (`/api/targets`)**: Supports starting with zero targets, dynamically adding/updating/removing downstream targets at runtime via REST API (`/api/targets`), persisting them to a standalone `targets.json` file (with [mcp-route-proxy.targets.schema.json](https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.targets.schema.json)), while preserving strict static-mode precedence when static targets are passed via CLI/env/config.
 - **Self-issued OAuth 2.0 (`client_credentials`) authentication**: Built-in `client_id` + `client_secret` token issuance (`POST /oauth/token`), HS256 JWT Bearer verification, and RFC 9728 / RFC 8414 discovery metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`).
-- **JSON configuration file, CLI generators & JSON Schema**: Supports automatic config discovery, `init-config` scaffolding, `config path|show|schema|validate` inspection commands, strict validation, and an accompanying [mcp-route-proxy.schema.json](https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json) for IDE autocomplete and AI agent comprehension (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)).
+- **JSON configuration file, CLI generators & JSON Schema**: Supports automatic config discovery, `init-config` scaffolding, `config path|show|schema|targets-schema|validate` inspection commands, strict validation, and accompanying JSON Schemas ([mcp-route-proxy.schema.json](https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.schema.json), [mcp-route-proxy.targets.schema.json](https://raw.githubusercontent.com/q32757468/mcp-route-proxy/main/mcp-route-proxy.targets.schema.json)) for IDE autocomplete and AI agent comprehension (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)).
 - **Conflict-safe parameter injection**: Injects a required string parameter (`mcp_instance_id` by default, customizable via `--param`) without `enum` restrictions, detects schema naming collisions, and strips the routing parameter before forwarding calls downstream.
 
 ## Usage
@@ -21,19 +22,20 @@ pnpm build
 ### Generate, Inspect & Validate Configuration
 
 ```bash
-# Generate default config at ./mcp-route-proxy.config.json (refuses to overwrite unless --force is passed)
+# Generate default config at ~/.mcp-route-proxy/mcp-route-proxy.config.json (refuses to overwrite unless --force is passed)
 npx -y mcp-route-proxy init-config
-npx -y mcp-route-proxy init-config ~/.mcp-route-proxy/mcp-route-proxy.config.json --force
+npx -y mcp-route-proxy init-config ./mcp-route-proxy.config.json --force
 
-# Inspect resolved config path & effective merged config (after env/CLI overrides)
+# Inspect resolved config path, dynamic targets store, & effective merged config
 npx -y mcp-route-proxy config path
 npx -y mcp-route-proxy config show
 
-# Print full JSON Schema (all fields, types, defaults, descriptions)
+# Print full JSON Schemas (all fields, types, defaults, descriptions)
 npx -y mcp-route-proxy config schema
+npx -y mcp-route-proxy config targets-schema
 
 # Validate a config file (catches unknown keys, bad types, out-of-range values)
-npx -y mcp-route-proxy config validate ./mcp-route-proxy.config.json
+npx -y mcp-route-proxy config validate ~/.mcp-route-proxy/mcp-route-proxy.config.json
 ```
 
 **Config Discovery & Override Precedence** (lowest to highest):
@@ -45,6 +47,10 @@ npx -y mcp-route-proxy config validate ./mcp-route-proxy.config.json
    - `~/.mcp-route-proxy/mcp-route-proxy.config.json` (user home directory)
 3. Environment variables (`MCP_ROUTE_PROXY_*`)
 4. CLI flags
+
+**Targets Mode & Standalone Persistence (`targets.json`)**:
+- **Static mode**: If non-empty static `targets` are supplied via `-t`/`--targets`, `MCP_ROUTE_PROXY_TARGETS`, or `targets` in the main config file, static targets take precedence (`targets.json` is neither read nor written, and `/api/targets` mutations return `409 Conflict`).
+- **Dynamic mode**: When no static targets are configured (the default for `init-config`), targets are loaded from and persisted to a standalone `targets.json` file resolved in order: `--targets-file` > `MCP_ROUTE_PROXY_TARGETS_FILE` > `config.targetsFile` > `targets.json` in the resolved config file's directory > `~/.mcp-route-proxy/targets.json`.
 
 Example config (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)):
 
@@ -119,12 +125,14 @@ Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontex
 
 ### CLI Commands & Options
 
-- `init-config [path] [--force]`: Generate a starter JSON config file (default: `./mcp-route-proxy.config.json`).
+- `init-config [path] [--force]`: Generate a starter JSON config file (default: `~/.mcp-route-proxy/mcp-route-proxy.config.json`, without static `targets` so dynamic mode works out of the box).
 - `config path [-c <path>]`: Print the resolved config file path.
-- `config show [options] [--show-secrets]`: Print the effective merged configuration as JSON (secrets redacted by default).
-- `config schema`: Print the full JSON Schema (`mcp-route-proxy.schema.json`) to stdout.
+- `config show [options] [--show-secrets]`: Print the effective merged configuration, `targetsMode`, and `targetsFile` as JSON (secrets redacted by default).
+- `config schema`: Print the full main config JSON Schema (`mcp-route-proxy.schema.json`) to stdout.
+- `config targets-schema`: Print the dynamic `targets.json` JSON Schema (`mcp-route-proxy.targets.schema.json`) to stdout.
 - `config validate [path]`: Validate a config file strictly.
 - `-c, --config <path>`: Path to JSON configuration file.
+- `--targets-file <path>`: Path to standalone dynamic targets JSON file.
 - `-t, --target <id=url>`: Downstream Streamable HTTP target mapping (repeatable; `<id>` cannot contain spaces or `=`).
 - `--targets <json>`: JSON object (`{"id":"url"}`) or array (`[{"id":"...","url":"..."}]`).
 - `-p, --port <number>`: HTTP listen port (default: `3100`).
@@ -148,15 +156,23 @@ Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontex
 
 ### Environment Variables
 
-- `MCP_ROUTE_PROXY_CONFIG`, `MCP_ROUTE_PROXY_HOST`, `MCP_ROUTE_PROXY_PORT`, `MCP_ROUTE_PROXY_PATH`, `MCP_ROUTE_PROXY_STATELESS`, `MCP_ROUTE_PROXY_PARAM`, `MCP_ROUTE_PROXY_PARAM_DESCRIPTION`, `MCP_ROUTE_PROXY_ALLOWED_HOSTS`, `MCP_ROUTE_PROXY_TIMEOUT`, `MCP_ROUTE_PROXY_EAGER`, `MCP_ROUTE_PROXY_TARGETS`, `MCP_ROUTE_PROXY_OAUTH_CLIENTS`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL`, `MCP_ROUTE_PROXY_OAUTH_ISSUER`, `MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET`, `MCP_ROUTE_PROXY_OAUTH_SCOPES`, `MCP_ROUTE_PROXY_NO_AUTH`.
+- `MCP_ROUTE_PROXY_CONFIG`, `MCP_ROUTE_PROXY_TARGETS_FILE`, `MCP_ROUTE_PROXY_HOST`, `MCP_ROUTE_PROXY_PORT`, `MCP_ROUTE_PROXY_PATH`, `MCP_ROUTE_PROXY_STATELESS`, `MCP_ROUTE_PROXY_PARAM`, `MCP_ROUTE_PROXY_PARAM_DESCRIPTION`, `MCP_ROUTE_PROXY_ALLOWED_HOSTS`, `MCP_ROUTE_PROXY_TIMEOUT`, `MCP_ROUTE_PROXY_EAGER`, `MCP_ROUTE_PROXY_TARGETS`, `MCP_ROUTE_PROXY_OAUTH_CLIENTS`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL`, `MCP_ROUTE_PROXY_OAUTH_ISSUER`, `MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET`, `MCP_ROUTE_PROXY_OAUTH_SCOPES`, `MCP_ROUTE_PROXY_NO_AUTH`.
 
 ### HTTP Endpoints & Agent Behavior
 
 - **Streamable HTTP**: `POST` / `GET` / `DELETE` `http://<host>:<port>/mcp` (override path with `--path`)
+- **Targets Management API** (unauthenticated REST API):
+  - `GET /api/targets`: List all active targets (`mode`, `targetsFile`, `targets` with `connected` and optional `lastError`).
+  - `GET /api/targets/schema`: Return JSON Schemas for `targets.json` and `POST`/`PUT` request bodies.
+  - `GET /api/targets/:id`: Inspect a single target.
+  - `POST /api/targets`: Create or upsert (`{ id, url }`; same `id` + same `url` is a no-op `200`, same `id` + different `url` updates `200`, new `id` creates `201`; multiple `id`s may share the same `url`). Returns `409` in static mode.
+  - `PUT /api/targets/:id`: Update an existing target's `{ url }` (`404` if missing, `409` in static mode).
+  - `DELETE /api/targets/:id`: Remove a target and close its downstream connection (`404` if missing, `409` in static mode).
+  - `POST /api/targets/:id/reconnect`: Force reconnect and probe `listTools` on a single target.
 - **OAuth 2.0 Token (when enabled)**: `POST http://<host>:<port>/oauth/token` (`grant_type=client_credentials`)
 - **OAuth Discovery (when enabled)**: `GET /.well-known/oauth-protected-resource/mcp` and `GET /.well-known/oauth-authorization-server`
 - **Health check**: `GET http://<host>:<port>/health` -> `{ status, routeParam, targets, streamableHttp, auth }`
-- **Routing & Caching**: Downstream instances must share identical tool schemas over Streamable HTTP (`http://` or `https://`). Schemas are fetched once from the first reachable target and cached (retried lazily on `tools/list` if unreachable at startup). Missing or unknown routing parameter values return an MCP tool error listing available instance IDs.
+- **Routing & Caching**: Downstream instances must share identical tool schemas over Streamable HTTP (`http://` or `https://`). When zero targets are configured, `tools/list` returns an empty list (`[]`); once targets exist, schemas are fetched lazily from the first reachable target and cached (clients listening on SSE receive `notifications/tools/list_changed` when tool availability transitions between empty and non-empty). Missing or unknown routing parameter values return an MCP tool error listing available instance IDs.
 
 ## Development & Tests
 

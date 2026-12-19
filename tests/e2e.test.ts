@@ -19,8 +19,10 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import type { Request, Response } from 'express';
 import { afterEach, describe, expect, it } from 'vitest';
+import { TARGETS_SCHEMA_URL } from '../src/config-schema.js';
 import { TargetRouter } from '../src/router.js';
 import { startProxyHttpServer } from '../src/server/http-server.js';
+import { TargetStore } from '../src/target-store.js';
 import type { Logger, ProxyConfig } from '../src/types.js';
 
 const silentLogger: Logger = {
@@ -954,13 +956,20 @@ describe('mcp-route-proxy end-to-end', () => {
         encoding: 'utf8'
       });
 
-    // 1. config schema matches repo mcp-route-proxy.schema.json
+    // 1. config schema & config targets-schema match repo JSON schemas
     const schemaRes = runCli(['config', 'schema']);
     expect(schemaRes.status).toBe(0);
     const diskSchema = JSON.parse(
       readFileSync(path.join(rootDir, 'mcp-route-proxy.schema.json'), 'utf8')
     ) as unknown;
     expect(JSON.parse(schemaRes.stdout)).toEqual(diskSchema);
+
+    const targetsSchemaRes = runCli(['config', 'targets-schema']);
+    expect(targetsSchemaRes.status).toBe(0);
+    const diskTargetsSchema = JSON.parse(
+      readFileSync(path.join(rootDir, 'mcp-route-proxy.targets.schema.json'), 'utf8')
+    ) as unknown;
+    expect(JSON.parse(targetsSchemaRes.stdout)).toEqual(diskTargetsSchema);
 
     // 2. init-config creates config file and refuses overwrite without --force
     const targetConfigPath = path.join(cwd, 'mcp-route-proxy.config.json');
@@ -1035,5 +1044,441 @@ describe('mcp-route-proxy end-to-end', () => {
     };
     expect(shownRaw.effectiveConfig.auth.signingSecret).not.toBe('[REDACTED]');
     expect(shownRaw.effectiveConfig.auth.clients[0]?.clientSecret).not.toBe('[REDACTED]');
+  });
+
+  it('supports dynamic /api/targets management, upsert, persistence across restarts, and static mode 409 lock', async () => {
+    const alpha = await startMockStreamableDownstream('alpha');
+    cleanups.push(() => alpha.close());
+    const beta = await startMockStreamableDownstream('beta');
+    cleanups.push(() => beta.close());
+
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'mcp-route-proxy-api-e2e-'));
+    cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
+    const targetsFilePath = path.join(tempDir, 'targets.json');
+    const targetStore = new TargetStore(targetsFilePath);
+
+    const baseConfig: ProxyConfig = {
+      host: '127.0.0.1',
+      port: 0,
+      mcpPath: '/mcp',
+      stateless: false,
+      routeParamName: 'mcp_instance_id',
+      routeParamDescription: 'Target instance ID',
+      timeoutMs: 10_000,
+      eagerConnect: false,
+      targets: []
+    };
+
+    const router1 = new TargetRouter(baseConfig, silentLogger);
+    await router1.initialize();
+    const proxy1 = await startProxyHttpServer(baseConfig, router1, silentLogger, {
+      targetsMode: 'dynamic',
+      targetStore
+    });
+    cleanups.push(() => proxy1.close());
+
+    // 1. Schema discovery endpoint works and rejects non-GET methods / reserved "schema" id
+    const schemaRes = await fetch(`${proxy1.apiTargetsUrl}/schema`);
+    expect(schemaRes.status).toBe(200);
+    const schemaJson = (await schemaRes.json()) as {
+      targetsFile: { $id?: string };
+      requests: { createOrUpsert: unknown; update: unknown };
+    };
+    expect(schemaJson.targetsFile.$id).toBe(TARGETS_SCHEMA_URL);
+    expect(schemaJson.requests.createOrUpsert).toBeDefined();
+    expect(schemaJson.requests.update).toBeDefined();
+
+    const postSchemaRes = await fetch(`${proxy1.apiTargetsUrl}/schema`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}'
+    });
+    expect(postSchemaRes.status).toBe(405);
+    expect(postSchemaRes.headers.get('allow')).toBe('GET');
+
+    const reservedIdRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'schema', url: alpha.url })
+    });
+    expect(reservedIdRes.status).toBe(400);
+
+    // 2. Empty dynamic start returns empty list and empty MCP tools without error
+    const listEmptyRes = await fetch(proxy1.apiTargetsUrl);
+    expect(listEmptyRes.status).toBe(200);
+    await expect(listEmptyRes.json()).resolves.toEqual({
+      mode: 'dynamic',
+      targetsFile: targetsFilePath,
+      targets: []
+    });
+
+    const mcpClient = new Client({ name: 'dynamic-api-client', version: '1.0.0' });
+    const mcpTransport = new StreamableHTTPClientTransport(new URL(proxy1.mcpUrl));
+    await mcpClient.connect(mcpTransport);
+    cleanups.push(() => mcpClient.close());
+
+    const emptyTools = await mcpClient.listTools();
+    expect(emptyTools.tools).toEqual([]);
+
+    // 3. Invalid JSON on /api returns REST JSON error (not JSON-RPC)
+    const invalidJsonRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{not-json'
+    });
+    expect(invalidJsonRes.status).toBe(400);
+    const invalidJsonBody = (await invalidJsonRes.json()) as Record<string, unknown>;
+    expect(invalidJsonBody.error).toBeTypeOf('string');
+    expect(invalidJsonBody.jsonrpc).toBeUndefined();
+
+    // 4. Add alpha via POST /api/targets -> 201 and immediately routable
+    const addAlphaRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_a', url: alpha.url })
+    });
+    expect(addAlphaRes.status).toBe(201);
+    await expect(addAlphaRes.json()).resolves.toMatchObject({
+      status: 'created',
+      target: {
+        id: 'inst_a',
+        transportType: 'http',
+        url: alpha.url,
+        connected: false
+      }
+    });
+
+    const loadedTools = await mcpClient.listTools();
+    expect(loadedTools.tools.map((t) => t.name)).toEqual([
+      'set_value',
+      'get_value',
+      'ping_instance'
+    ]);
+
+    const callAlpha = await mcpClient.callTool({
+      name: 'ping_instance',
+      arguments: { mcp_instance_id: 'inst_a' }
+    });
+    expect(getFirstText(callAlpha)).toBe('pong:alpha');
+
+    // 5. Strategy B upsert: same id + same url -> 200 unchanged; same id + new url -> 200 updated
+    const unchangedRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_a', url: alpha.url })
+    });
+    expect(unchangedRes.status).toBe(200);
+    await expect(unchangedRes.json()).resolves.toMatchObject({
+      status: 'unchanged',
+      target: { id: 'inst_a', url: alpha.url, connected: true }
+    });
+
+    const overwriteRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_a', url: beta.url })
+    });
+    expect(overwriteRes.status).toBe(200);
+    await expect(overwriteRes.json()).resolves.toMatchObject({
+      status: 'updated',
+      target: { id: 'inst_a', url: beta.url, connected: false }
+    });
+
+    const callAfterOverwrite = await mcpClient.callTool({
+      name: 'ping_instance',
+      arguments: { mcp_instance_id: 'inst_a' }
+    });
+    expect(getFirstText(callAfterOverwrite)).toBe('pong:beta');
+
+    // 6. Different id pointing to the same URL is allowed
+    const aliasRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_b', url: beta.url })
+    });
+    expect(aliasRes.status).toBe(201);
+
+    // 7. PUT updates inst_b back to alpha.url, and reconnect verifies connectivity
+    const putRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: alpha.url })
+    });
+    expect(putRes.status).toBe(200);
+    await expect(putRes.json()).resolves.toMatchObject({
+      status: 'updated',
+      target: { id: 'inst_b', url: alpha.url }
+    });
+
+    const reconnectRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b/reconnect`, {
+      method: 'POST'
+    });
+    expect(reconnectRes.status).toBe(200);
+    await expect(reconnectRes.json()).resolves.toMatchObject({
+      status: 'connected',
+      target: { id: 'inst_b', url: alpha.url, connected: true }
+    });
+
+    // 8. Concurrent POST mutations persist both targets without losing updates
+    const [c1, c2] = await Promise.all([
+      fetch(proxy1.apiTargetsUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'conc_1', url: alpha.url })
+      }),
+      fetch(proxy1.apiTargetsUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'conc_2', url: beta.url })
+      })
+    ]);
+    expect(c1.status).toBe(201);
+    expect(c2.status).toBe(201);
+
+    // 9. DELETE removes target and clears tools when empty
+    const delRes = await fetch(`${proxy1.apiTargetsUrl}/conc_1`, {
+      method: 'DELETE'
+    });
+    expect(delRes.status).toBe(200);
+    await expect(delRes.json()).resolves.toEqual({ status: 'deleted', id: 'conc_1' });
+
+    const missingGetRes = await fetch(`${proxy1.apiTargetsUrl}/conc_1`);
+    expect(missingGetRes.status).toBe(404);
+
+    // Close proxy1 and restart from the persisted targets.json
+    await mcpClient.close();
+    await proxy1.close();
+
+    const persisted = await targetStore.load();
+    expect(persisted.map((t) => ({ id: t.id, url: t.url }))).toEqual([
+      { id: 'inst_a', url: beta.url },
+      { id: 'inst_b', url: alpha.url },
+      { id: 'conc_2', url: beta.url }
+    ]);
+
+    const restartedConfig: ProxyConfig = { ...baseConfig, targets: persisted };
+    const router2 = new TargetRouter(restartedConfig, silentLogger);
+    await router2.initialize();
+    const proxy2 = await startProxyHttpServer(restartedConfig, router2, silentLogger, {
+      targetsMode: 'dynamic',
+      targetStore
+    });
+    cleanups.push(() => proxy2.close());
+
+    const client2 = new Client({ name: 'restarted-client', version: '1.0.0' });
+    await client2.connect(new StreamableHTTPClientTransport(new URL(proxy2.mcpUrl)));
+    cleanups.push(() => client2.close());
+    const callRestarted = await client2.callTool({
+      name: 'ping_instance',
+      arguments: { mcp_instance_id: 'inst_b' }
+    });
+    expect(getFirstText(callRestarted)).toBe('pong:alpha');
+
+    const badReconnectMethod = await fetch(`${proxy2.apiTargetsUrl}/inst_b/reconnect`);
+    expect(badReconnectMethod.status).toBe(405);
+
+    for (const id of ['inst_a', 'inst_b', 'conc_2']) {
+      const d = await fetch(`${proxy2.apiTargetsUrl}/${id}`, { method: 'DELETE' });
+      expect(d.status).toBe(200);
+    }
+    const afterAllDeletedTools = await client2.listTools();
+    expect(afterAllDeletedTools.tools).toEqual([]);
+    await expect(targetStore.load()).resolves.toEqual([]);
+
+    // 10. Static mode allows GET /api/targets and reconnect, rejects mutations with 409
+    const staticConfig: ProxyConfig = {
+      ...baseConfig,
+      targets: [{ id: 'static_a', transportType: 'http', url: alpha.url }]
+    };
+    const staticRouter = new TargetRouter(staticConfig, silentLogger);
+    await staticRouter.initialize();
+    const staticProxy = await startProxyHttpServer(
+      staticConfig,
+      staticRouter,
+      silentLogger
+    );
+    cleanups.push(() => staticProxy.close());
+
+    const staticList = await fetch(staticProxy.apiTargetsUrl);
+    expect(staticList.status).toBe(200);
+    await expect(staticList.json()).resolves.toEqual({
+      mode: 'static',
+      targetsFile: null,
+      targets: [
+        {
+          id: 'static_a',
+          transportType: 'http',
+          url: alpha.url,
+          connected: true
+        }
+      ]
+    });
+
+    const staticPost = await fetch(staticProxy.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'extra', url: beta.url })
+    });
+    expect(staticPost.status).toBe(409);
+
+    const staticPut = await fetch(`${staticProxy.apiTargetsUrl}/static_a`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: beta.url })
+    });
+    expect(staticPut.status).toBe(409);
+
+    const staticDelete = await fetch(`${staticProxy.apiTargetsUrl}/static_a`, {
+      method: 'DELETE'
+    });
+    expect(staticDelete.status).toBe(409);
+
+    const staticReconnect = await fetch(
+      `${staticProxy.apiTargetsUrl}/static_a/reconnect`,
+      { method: 'POST' }
+    );
+    expect(staticReconnect.status).toBe(200);
+  });
+
+  it('persists dynamic targets alongside ~/.mcp-route-proxy config and keeps static -t precedence via compiled CLI', async () => {
+    const alpha = await startMockStreamableDownstream('cli_dyn_a');
+    cleanups.push(() => alpha.close());
+    const beta = await startMockStreamableDownstream('cli_dyn_b');
+    cleanups.push(() => beta.close());
+
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const cliPath = path.resolve(currentDir, '../dist/cli.js');
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'mcp-route-proxy-cli-dyn-'));
+    cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
+    const homeDir = path.join(tempDir, 'home');
+    const port1 = await allocateFreePort();
+
+    // 1. Default init-config writes to ~/.mcp-route-proxy/mcp-route-proxy.config.json without targets
+    const initRes = spawnSync(process.execPath, [cliPath, 'init-config'], {
+      cwd: tempDir,
+      env: { ...process.env, HOME: homeDir },
+      encoding: 'utf8'
+    });
+    expect(initRes.status).toBe(0);
+    const defaultCfgPath = path.join(
+      homeDir,
+      '.mcp-route-proxy',
+      'mcp-route-proxy.config.json'
+    );
+    expect(initRes.stdout).toContain(defaultCfgPath);
+
+    const cfgJson = JSON.parse(readFileSync(defaultCfgPath, 'utf8')) as {
+      targets?: unknown;
+    };
+    expect(cfgJson.targets).toBeUndefined();
+
+    // Helper to spawn compiled CLI and wait until listening
+    const spawnProxy = (args: string[], port: number) => {
+      const child = spawn(process.execPath, [cliPath, ...args], {
+        cwd: tempDir,
+        env: { ...process.env, HOME: homeDir },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      cleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            if (child.exitCode !== null) {
+              resolve();
+              return;
+            }
+            child.once('exit', () => resolve());
+            child.kill('SIGTERM');
+          })
+      );
+
+      return new Promise<{
+        stop: () => Promise<void>;
+        baseUrl: string;
+      }>((resolve, reject) => {
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          reject(new Error(`CLI timed out. stdout=${stdout} stderr=${stderr}`));
+        }, 10_000);
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk.toString();
+          if (stdout.includes('Configured targets (')) {
+            clearTimeout(timer);
+            resolve({
+              baseUrl: `http://127.0.0.1:${port}`,
+              stop: () =>
+                new Promise<void>((resStop) => {
+                  if (child.exitCode !== null) {
+                    resStop();
+                    return;
+                  }
+                  child.once('exit', () => resStop());
+                  child.kill('SIGTERM');
+                })
+            });
+          }
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`CLI exited early (${code}): ${stderr}`));
+        });
+      });
+    };
+
+    // 2. Start CLI in dynamic mode (--no-auth --port port1) -> uses ~/.mcp-route-proxy/targets.json
+    const proc1 = await spawnProxy(['--no-auth', '--port', String(port1)], port1);
+    const addRes = await fetch(`${proc1.baseUrl}/api/targets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'dyn_one', url: alpha.url })
+    });
+    expect(addRes.status).toBe(201);
+    await proc1.stop();
+
+    const expectedTargetsFile = path.join(homeDir, '.mcp-route-proxy', 'targets.json');
+    const savedFile = JSON.parse(readFileSync(expectedTargetsFile, 'utf8')) as {
+      targets: Array<{ id: string; url: string }>;
+    };
+    expect(savedFile.targets).toEqual([{ id: 'dyn_one', url: alpha.url }]);
+
+    // 3. Restart CLI -> automatically reloads dyn_one from ~/.mcp-route-proxy/targets.json
+    const port2 = await allocateFreePort();
+    const proc2 = await spawnProxy(['--no-auth', '--port', String(port2)], port2);
+    const list2 = await fetch(`${proc2.baseUrl}/api/targets`);
+    await expect(list2.json()).resolves.toMatchObject({
+      mode: 'dynamic',
+      targetsFile: expectedTargetsFile,
+      targets: [{ id: 'dyn_one', url: alpha.url }]
+    });
+    await proc2.stop();
+
+    // 4. Start CLI with static -t -> static takes precedence, ignores targets.json and rejects POST with 409
+    const port3 = await allocateFreePort();
+    const proc3 = await spawnProxy(
+      ['--no-auth', '--port', String(port3), '-t', `only_static=${beta.url}`],
+      port3
+    );
+    const list3 = await fetch(`${proc3.baseUrl}/api/targets`);
+    await expect(list3.json()).resolves.toMatchObject({
+      mode: 'static',
+      targetsFile: null,
+      targets: [{ id: 'only_static', url: beta.url }]
+    });
+    const staticDeny = await fetch(`${proc3.baseUrl}/api/targets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'dyn_two', url: alpha.url })
+    });
+    expect(staticDeny.status).toBe(409);
+    await proc3.stop();
+
+    // targets.json remained intact
+    const savedAfterStatic = JSON.parse(readFileSync(expectedTargetsFile, 'utf8')) as {
+      targets: Array<{ id: string; url: string }>;
+    };
+    expect(savedAfterStatic.targets).toEqual([{ id: 'dyn_one', url: alpha.url }]);
   });
 });

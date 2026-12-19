@@ -16,9 +16,12 @@ import {
   parseTargetSpec
 } from '../src/cli-parser.js';
 import {
+  API_TARGETS_PATH,
   CONFIG_SCHEMA_URL,
   DEFAULT_CONFIG_FILENAME,
-  DEFAULT_USER_CONFIG_DIRNAME
+  DEFAULT_TARGETS_FILENAME,
+  DEFAULT_USER_CONFIG_DIRNAME,
+  TARGETS_SCHEMA_URL
 } from '../src/config-schema.js';
 
 describe('parseTargetSpec', () => {
@@ -356,7 +359,11 @@ describe('parseCliArgs', () => {
 
     expect(parseCliArgs(['init-config'], opts)).toEqual({
       kind: 'init-config',
-      targetPath: path.join(opts.cwd, DEFAULT_CONFIG_FILENAME),
+      targetPath: path.join(
+        opts.homeDir,
+        DEFAULT_USER_CONFIG_DIRNAME,
+        DEFAULT_CONFIG_FILENAME
+      ),
       force: false
     });
 
@@ -373,6 +380,10 @@ describe('parseCliArgs', () => {
 
     expect(parseCliArgs(['config', 'schema'], opts)).toEqual({
       kind: 'config-schema'
+    });
+
+    expect(parseCliArgs(['config', 'targets-schema'], opts)).toEqual({
+      kind: 'config-targets-schema'
     });
 
     const missingPath = parseCliArgs(['config', 'path'], opts);
@@ -392,6 +403,10 @@ describe('parseCliArgs', () => {
     if (showDefault.kind === 'config-show') {
       expect(showDefault.resolvedPath).toBeUndefined();
       expect(showDefault.source).toBe('none');
+      expect(showDefault.targetsMode).toBe('dynamic');
+      expect(showDefault.targetsFile).toBe(
+        path.join(opts.homeDir, DEFAULT_USER_CONFIG_DIRNAME, DEFAULT_TARGETS_FILENAME)
+      );
       expect(showDefault.effectiveConfig.port).toBe(3888);
       expect(showDefault.effectiveConfig.targets).toEqual([]);
       expect(showDefault.showSecrets).toBe(false);
@@ -403,7 +418,7 @@ describe('parseCliArgs', () => {
       expect(showSecrets.showSecrets).toBe(true);
     }
 
-    // config validate validates explicit or discovered config file
+    // config validate validates explicit or discovered config file (including empty targets)
     const validFile = writeTempConfig(path.join(opts.cwd, 'valid.json'), {
       targets: [{ id: 'a', url: 'http://127.0.0.1:4001/mcp' }]
     });
@@ -414,8 +429,17 @@ describe('parseCliArgs', () => {
       expect(validated.config.targets).toHaveLength(1);
     }
 
-    const badFile = writeTempConfig(path.join(opts.cwd, 'bad.json'), {
+    const emptyTargetsFile = writeTempConfig(path.join(opts.cwd, 'empty-targets.json'), {
       targets: []
+    });
+    const validatedEmpty = parseCliArgs(['config', 'validate', emptyTargetsFile], opts);
+    expect(validatedEmpty.kind).toBe('config-validate');
+    if (validatedEmpty.kind === 'config-validate') {
+      expect(validatedEmpty.config.targets).toEqual([]);
+    }
+
+    const badFile = writeTempConfig(path.join(opts.cwd, 'bad.json'), {
+      unknownField: true
     });
     expect(() => parseCliArgs(['config', 'validate', badFile], opts)).toThrow(
       CliArgumentError
@@ -485,20 +509,94 @@ describe('parseCliArgs', () => {
     expect(help).toContain('config path');
     expect(help).toContain('config show');
     expect(help).toContain('config schema');
+    expect(help).toContain('config targets-schema');
     expect(help).toContain('config validate');
     expect(help).toContain(CONFIG_SCHEMA_URL);
+    expect(help).toContain(TARGETS_SCHEMA_URL);
     expect(help).toContain('Endpoints (once listening):');
     expect(help).toContain('/mcp');
+    expect(help).toContain(API_TARGETS_PATH);
     expect(help).toContain('/oauth/token');
     expect(help).toContain('/health');
     expect(help).toContain('--config');
+    expect(help).toContain('--targets-file');
     expect(help).toContain('--oauth-client');
     expect(help).toContain('--oauth-client agent:super-secret');
     expect(help).not.toContain('/sse');
     expect(help).not.toContain('--no-sse');
   });
 
-  it('rejects duplicate ids, invalid param names, and missing targets', () => {
+  it('resolves dynamic targetsFile precedence (cli > env > config.targetsFile > config-dir > home) and static override', () => {
+    const base = makeTempDir();
+    const cwd = path.join(base, 'proj');
+    const homeDir = path.join(base, 'home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+
+    // 1. No config file, no targets -> dynamic mode using ~/.mcp-route-proxy/targets.json
+    const bareRun = parseCliArgs([], { cwd, homeDir, env: {} });
+    expect(bareRun.kind).toBe('run');
+    if (bareRun.kind !== 'run') return;
+    expect(bareRun.targetsMode).toBe('dynamic');
+    expect(bareRun.config.targets).toEqual([]);
+    expect(bareRun.targetsFile).toBe(
+      path.join(homeDir, DEFAULT_USER_CONFIG_DIRNAME, DEFAULT_TARGETS_FILENAME)
+    );
+
+    // 2. Main config exists without targets -> same directory targets.json
+    const localCfgDir = path.join(cwd, 'nested');
+    const localCfg = writeTempConfig(path.join(localCfgDir, 'proxy.json'), {
+      port: 3101
+    });
+    const sameDirRun = parseCliArgs(['-c', localCfg], { cwd, homeDir, env: {} });
+    expect(sameDirRun.kind).toBe('run');
+    if (sameDirRun.kind !== 'run') return;
+    expect(sameDirRun.targetsMode).toBe('dynamic');
+    expect(sameDirRun.targetsFile).toBe(path.join(localCfgDir, DEFAULT_TARGETS_FILENAME));
+
+    // 3. Explicit targetsFile in config resolves relative to config file directory
+    const cfgWithTargetsFile = writeTempConfig(path.join(localCfgDir, 'with-file.json'), {
+      targetsFile: './custom/my-targets.json'
+    });
+    const fileFieldRun = parseCliArgs(['-c', cfgWithTargetsFile], { cwd, homeDir, env: {} });
+    expect(fileFieldRun.kind).toBe('run');
+    if (fileFieldRun.kind !== 'run') return;
+    expect(fileFieldRun.targetsFile).toBe(path.join(localCfgDir, 'custom', 'my-targets.json'));
+
+    // 4. Env overrides config.targetsFile, CLI --targets-file overrides env
+    const envRun = parseCliArgs(['-c', cfgWithTargetsFile], {
+      cwd,
+      homeDir,
+      env: { MCP_ROUTE_PROXY_TARGETS_FILE: './env-targets.json' }
+    });
+    expect(envRun.kind).toBe('run');
+    if (envRun.kind !== 'run') return;
+    expect(envRun.targetsFile).toBe(path.join(cwd, 'env-targets.json'));
+
+    const cliOverrideRun = parseCliArgs(
+      ['-c', cfgWithTargetsFile, '--targets-file', '~/cli-targets.json'],
+      {
+        cwd,
+        homeDir,
+        env: { MCP_ROUTE_PROXY_TARGETS_FILE: './env-targets.json' }
+      }
+    );
+    expect(cliOverrideRun.kind).toBe('run');
+    if (cliOverrideRun.kind !== 'run') return;
+    expect(cliOverrideRun.targetsFile).toBe(path.join(homeDir, 'cli-targets.json'));
+
+    // 5. Static targets present -> static mode, targetsFile ignored
+    const staticRun = parseCliArgs(
+      ['-c', cfgWithTargetsFile, '-t', 'a=http://127.0.0.1:4001/mcp'],
+      { cwd, homeDir, env: {} }
+    );
+    expect(staticRun.kind).toBe('run');
+    if (staticRun.kind !== 'run') return;
+    expect(staticRun.targetsMode).toBe('static');
+    expect(staticRun.targetsFile).toBeUndefined();
+  });
+
+  it('rejects duplicate ids and invalid param names', () => {
     const opts = isolatedOpts();
     expect(() =>
       parseCliArgs(
@@ -515,7 +613,5 @@ describe('parseCliArgs', () => {
     expect(() =>
       parseCliArgs(['-t', 'a=http://127.0.0.1:4001/mcp', '--param', '$bad'], opts)
     ).toThrow(CliArgumentError);
-
-    expect(() => parseCliArgs([], opts)).toThrow(CliArgumentError);
   });
 });

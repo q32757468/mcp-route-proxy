@@ -11,6 +11,16 @@ export interface HttpDownstreamTargetConfig {
  */
 export type DownstreamTargetConfig = HttpDownstreamTargetConfig;
 
+export type TargetsMode = 'static' | 'dynamic';
+
+export interface TargetRuntimeStatus {
+  id: string;
+  transportType: 'http';
+  url: string;
+  connected: boolean;
+  lastError?: string;
+}
+
 export interface OAuthClientConfig {
   clientId: string;
   clientSecret: string;
@@ -49,6 +59,7 @@ export interface ProxyConfig {
   allowedHosts?: string[];
   timeoutMs: number;
   eagerConnect: boolean;
+  targetsFile?: string;
   targets: DownstreamTargetConfig[];
   auth?: OAuthAuthConfig;
 }

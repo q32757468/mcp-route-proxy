@@ -6,9 +6,25 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { NextFunction, Request, Response } from 'express';
-import { HEALTH_PATH } from '../config-schema.js';
+import {
+  API_PREFIX,
+  API_TARGETS_PATH,
+  formatZodIssues,
+  generateTargetsApiSchemas,
+  HEALTH_PATH,
+  isReservedApiPath,
+  TargetEntrySchema,
+  UpdateTargetBodySchema,
+  validateHttpUrl
+} from '../config-schema.js';
 import type { TargetRouter } from '../router.js';
-import type { Logger, ProxyConfig } from '../types.js';
+import type { TargetStore } from '../target-store.js';
+import type {
+  DownstreamTargetConfig,
+  Logger,
+  ProxyConfig,
+  TargetsMode
+} from '../types.js';
 import { createSelfIssuedOAuthController } from './auth.js';
 import { createProxyMcpServer } from './proxy-server.js';
 
@@ -18,11 +34,17 @@ interface StreamableSession {
   closing: boolean;
 }
 
+export interface StartProxyHttpServerOptions {
+  targetsMode?: TargetsMode;
+  targetStore?: TargetStore;
+}
+
 export interface RunningProxyServer {
   host: string;
   port: number;
   mcpUrl: string;
   healthUrl: string;
+  apiTargetsUrl: string;
   tokenUrl?: string;
   httpServer: NodeHttpServer;
   close(): Promise<void>;
@@ -79,19 +101,150 @@ function formatHostForUrl(host: string): string {
   return host;
 }
 
+function sendApiError(res: Response, statusCode: number, message: string): void {
+  if (res.headersSent) {
+    return;
+  }
+  res.status(statusCode).json({ error: message });
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function parseJsonSchemaWithUrl<T extends { url: string }>(
+  rawBody: unknown,
+  emptyObjectMessage: string,
+  schema: {
+    safeParse: (input: unknown) =>
+      | { success: true; data: T }
+      | { success: false; error: { issues: Parameters<typeof formatZodIssues>[0] } };
+  },
+  getUrlLabel: (data: T) => string
+): { ok: true; data: T } | { ok: false; message: string } {
+  if (!isPlainRecord(rawBody)) {
+    return { ok: false, message: emptyObjectMessage };
+  }
+
+  const parsed = schema.safeParse(rawBody);
+  if (!parsed.success) {
+    return { ok: false, message: formatZodIssues(parsed.error.issues) };
+  }
+
+  try {
+    return {
+      ok: true,
+      data: {
+        ...parsed.data,
+        url: validateHttpUrl(parsed.data.url, getUrlLabel(parsed.data))
+      }
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      message: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+function parseCreateOrUpsertTargetBody(
+  rawBody: unknown
+): { ok: true; target: DownstreamTargetConfig } | { ok: false; message: string } {
+  const parsed = parseJsonSchemaWithUrl(
+    rawBody,
+    'Request body must be a JSON object with "id" and "url".',
+    TargetEntrySchema,
+    (data) => `target "${data.id}"`
+  );
+  if (!parsed.ok) {
+    return parsed;
+  }
+  if (parsed.data.id === 'schema') {
+    return {
+      ok: false,
+      message: 'Target id "schema" is reserved.'
+    };
+  }
+  return {
+    ok: true,
+    target: {
+      id: parsed.data.id,
+      transportType: 'http',
+      url: parsed.data.url
+    }
+  };
+}
+
+function parseUpdateTargetUrlBody(
+  rawBody: unknown,
+  targetId: string
+): { ok: true; url: string } | { ok: false; message: string } {
+  const parsed = parseJsonSchemaWithUrl(
+    rawBody,
+    'Request body must be a JSON object with "url".',
+    UpdateTargetBodySchema,
+    () => `target "${targetId}"`
+  );
+  if (!parsed.ok) {
+    return parsed;
+  }
+  return { ok: true, url: parsed.data.url };
+}
+
 export async function startProxyHttpServer(
   config: ProxyConfig,
   router: TargetRouter,
-  logger: Logger
+  logger: Logger,
+  options: StartProxyHttpServerOptions = {}
 ): Promise<RunningProxyServer> {
   const app = createMcpExpressApp({
     host: config.host,
     allowedHosts: config.allowedHosts
   });
 
+  const targetsMode: TargetsMode =
+    options.targetsMode ??
+    (options.targetStore
+      ? 'dynamic'
+      : config.targets.length > 0
+        ? 'static'
+        : 'dynamic');
+  const targetStore = targetsMode === 'dynamic' ? options.targetStore : undefined;
+  const targetsApiSchemas = generateTargetsApiSchemas();
+
   const streamableSessions = new Map<string, StreamableSession>();
   let closed = false;
   let fallbackOrigin = `http://${formatHostForUrl(config.host)}:${config.port}`;
+  let mutationChain: Promise<void> = Promise.resolve();
+
+  const runSerializedMutation = <T>(fn: () => Promise<T>): Promise<T> => {
+    const task = mutationChain.then(fn);
+    mutationChain = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task;
+  };
+
+  const notifyToolListChanged = (): void => {
+    for (const session of streamableSessions.values()) {
+      if (!session.closing) {
+        void session.server.sendToolListChanged().catch(() => {});
+      }
+    }
+  };
+
+  const rejectStaticMutation = (res: Response): boolean => {
+    if (targetsMode === 'static') {
+      sendApiError(
+        res,
+        409,
+        'Server is running in static targets mode; dynamic target modification via /api/targets is disabled.'
+      );
+      return true;
+    }
+    return false;
+  };
 
   app.get(HEALTH_PATH, (_req: Request, res: Response) => {
     res.json({
@@ -109,6 +262,257 @@ export async function startProxyHttpServer(
             enabled: false
           }
     });
+  });
+
+  // Management REST API for downstream targets (no auth enforced for now)
+  app.get(`${API_TARGETS_PATH}/schema`, (_req: Request, res: Response) => {
+    res.json(targetsApiSchemas);
+  });
+
+  app.all(`${API_TARGETS_PATH}/schema`, (_req: Request, res: Response) => {
+    res.setHeader('Allow', 'GET');
+    sendApiError(res, 405, 'Method not allowed on /api/targets/schema. Use GET.');
+  });
+
+  app.get(API_TARGETS_PATH, (_req: Request, res: Response) => {
+    res.json({
+      mode: targetsMode,
+      targetsFile: targetStore?.filePath ?? null,
+      targets: router.listTargets()
+    });
+  });
+
+  const persistAndUpsert = async (
+    nextTarget: DownstreamTargetConfig,
+    existingPresent: boolean
+  ) => {
+    if (targetStore) {
+      const current = router.getTargetsConfig();
+      const nextTargets = existingPresent
+        ? current.map((item) => (item.id === nextTarget.id ? nextTarget : item))
+        : [...current, nextTarget];
+      await targetStore.save(nextTargets);
+    }
+
+    const outcome = await router.upsertTarget(nextTarget);
+    return {
+      statusCode: outcome.action === 'created' ? 201 : 200,
+      status: outcome.action,
+      target: router.getTarget(nextTarget.id)!,
+      toolsAvailabilityChanged: outcome.toolsAvailabilityChanged
+    };
+  };
+
+  app.post(API_TARGETS_PATH, async (req: Request, res: Response) => {
+    if (rejectStaticMutation(res)) {
+      return;
+    }
+
+    const parsed = parseCreateOrUpsertTargetBody(req.body);
+    if (!parsed.ok) {
+      sendApiError(res, 400, parsed.message);
+      return;
+    }
+
+    try {
+      const result = await runSerializedMutation(async () => {
+        const existing = router.getTarget(parsed.target.id);
+        if (existing && existing.url === parsed.target.url) {
+          return {
+            statusCode: 200,
+            status: 'unchanged' as const,
+            target: existing,
+            toolsAvailabilityChanged: false
+          };
+        }
+        return persistAndUpsert(parsed.target, Boolean(existing));
+      });
+
+      if (result.toolsAvailabilityChanged) {
+        notifyToolListChanged();
+      }
+
+      res.status(result.statusCode).json({
+        status: result.status,
+        target: result.target
+      });
+    } catch (error) {
+      logger.error(
+        `API POST ${API_TARGETS_PATH} error: ${error instanceof Error ? error.message : String(error)}`
+      );
+      sendApiError(res, 500, 'Failed to save downstream target');
+    }
+  });
+
+  app.get(`${API_TARGETS_PATH}/:id`, (req: Request, res: Response) => {
+    const id = getSingleHeader(req.params.id);
+    const target = id ? router.getTarget(id) : undefined;
+    if (!target) {
+      sendApiError(res, 404, `Target "${id ?? ''}" not found`);
+      return;
+    }
+    res.json({ target });
+  });
+
+  app.put(`${API_TARGETS_PATH}/:id`, async (req: Request, res: Response) => {
+    if (rejectStaticMutation(res)) {
+      return;
+    }
+
+    const id = getSingleHeader(req.params.id);
+    if (!id) {
+      sendApiError(res, 400, 'Missing target id');
+      return;
+    }
+
+    const parsed = parseUpdateTargetUrlBody(req.body, id);
+    if (!parsed.ok) {
+      sendApiError(res, 400, parsed.message);
+      return;
+    }
+
+    try {
+      const result = await runSerializedMutation(async () => {
+        const existing = router.getTarget(id);
+        if (!existing) {
+          return { found: false as const };
+        }
+        if (existing.url === parsed.url) {
+          return {
+            found: true as const,
+            status: 'unchanged' as const,
+            target: existing
+          };
+        }
+
+        const upserted = await persistAndUpsert(
+          { id, transportType: 'http', url: parsed.url },
+          true
+        );
+        return {
+          found: true as const,
+          status: upserted.status,
+          target: upserted.target
+        };
+      });
+
+      if (!result.found) {
+        sendApiError(res, 404, `Target "${id}" not found`);
+        return;
+      }
+
+      res.json({
+        status: result.status,
+        target: result.target
+      });
+    } catch (error) {
+      logger.error(
+        `API PUT ${API_TARGETS_PATH}/${id} error: ${error instanceof Error ? error.message : String(error)}`
+      );
+      sendApiError(res, 500, 'Failed to update downstream target');
+    }
+  });
+
+  app.delete(`${API_TARGETS_PATH}/:id`, async (req: Request, res: Response) => {
+    if (rejectStaticMutation(res)) {
+      return;
+    }
+
+    const id = getSingleHeader(req.params.id);
+    if (!id) {
+      sendApiError(res, 400, 'Missing target id');
+      return;
+    }
+
+    try {
+      const result = await runSerializedMutation(async () => {
+        const existing = router.getTarget(id);
+        if (!existing) {
+          return { found: false as const };
+        }
+
+        if (targetStore) {
+          const nextTargets = router
+            .getTargetsConfig()
+            .filter((item) => item.id !== id);
+          await targetStore.save(nextTargets);
+        }
+
+        const outcome = await router.removeTarget(id);
+        return {
+          found: true as const,
+          toolsAvailabilityChanged: outcome.toolsAvailabilityChanged
+        };
+      });
+
+      if (!result.found) {
+        sendApiError(res, 404, `Target "${id}" not found`);
+        return;
+      }
+
+      if (result.toolsAvailabilityChanged) {
+        notifyToolListChanged();
+      }
+
+      res.json({
+        status: 'deleted',
+        id
+      });
+    } catch (error) {
+      logger.error(
+        `API DELETE ${API_TARGETS_PATH}/${id} error: ${error instanceof Error ? error.message : String(error)}`
+      );
+      sendApiError(res, 500, 'Failed to delete downstream target');
+    }
+  });
+
+  app.post(`${API_TARGETS_PATH}/:id/reconnect`, async (req: Request, res: Response) => {
+    const id = getSingleHeader(req.params.id);
+    if (!id || !router.getTarget(id)) {
+      sendApiError(res, 404, `Target "${id ?? ''}" not found`);
+      return;
+    }
+
+    try {
+      const target = await router.reconnectTarget(id);
+      res.json({
+        status: 'connected',
+        target
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      res.status(502).json({
+        error: message,
+        target: router.getTarget(id) ?? null
+      });
+    }
+  });
+
+  app.all(API_TARGETS_PATH, (_req: Request, res: Response) => {
+    res.setHeader('Allow', 'GET, POST');
+    sendApiError(res, 405, 'Method not allowed on /api/targets. Use GET or POST.');
+  });
+
+  app.all(`${API_TARGETS_PATH}/:id`, (_req: Request, res: Response) => {
+    res.setHeader('Allow', 'GET, PUT, DELETE');
+    sendApiError(
+      res,
+      405,
+      'Method not allowed on /api/targets/:id. Use GET, PUT, or DELETE.'
+    );
+  });
+
+  app.all(`${API_TARGETS_PATH}/:id/reconnect`, (_req: Request, res: Response) => {
+    res.setHeader('Allow', 'POST');
+    sendApiError(
+      res,
+      405,
+      'Method not allowed on /api/targets/:id/reconnect. Use POST.'
+    );
+  });
+
+  app.use(API_PREFIX, (_req: Request, res: Response) => {
+    sendApiError(res, 404, 'API endpoint not found');
   });
 
   if (config.auth) {
@@ -290,24 +694,38 @@ export async function startProxyHttpServer(
     sendJsonRpcError(res, 405, -32000, 'Method not allowed.');
   });
 
-  // Return structured JSON-RPC errors instead of Express default HTML on body-parser failures.
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  // Return structured JSON errors on body-parser or middleware failures.
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) {
       return;
     }
     const errRecord = err as { type?: unknown; status?: unknown; message?: unknown };
+    const isApiRequest = isReservedApiPath(req.path);
+
     if (err instanceof SyntaxError || errRecord?.type === 'entity.parse.failed') {
-      sendJsonRpcError(res, 400, -32700, 'Parse error: Invalid JSON');
+      if (isApiRequest) {
+        sendApiError(res, 400, 'Parse error: Invalid JSON');
+      } else {
+        sendJsonRpcError(res, 400, -32700, 'Parse error: Invalid JSON');
+      }
       return;
     }
     if (errRecord?.type === 'entity.too.large' || errRecord?.status === 413) {
-      sendJsonRpcError(res, 413, -32000, 'Payload Too Large');
+      if (isApiRequest) {
+        sendApiError(res, 413, 'Payload Too Large');
+      } else {
+        sendJsonRpcError(res, 413, -32000, 'Payload Too Large');
+      }
       return;
     }
     const status = typeof errRecord?.status === 'number' ? errRecord.status : 500;
     const message =
       typeof errRecord?.message === 'string' ? errRecord.message : 'Internal server error';
-    sendJsonRpcError(res, status, -32603, message);
+    if (isApiRequest) {
+      sendApiError(res, status, message);
+    } else {
+      sendJsonRpcError(res, status, -32603, message);
+    }
   });
 
   const httpServer = await new Promise<NodeHttpServer>((resolve, reject) => {
@@ -322,6 +740,7 @@ export async function startProxyHttpServer(
 
   const mcpUrl = `${fallbackOrigin}${config.mcpPath}`;
   const healthUrl = `${fallbackOrigin}${HEALTH_PATH}`;
+  const apiTargetsUrl = `${fallbackOrigin}${API_TARGETS_PATH}`;
   const tokenUrl = config.auth ? `${fallbackOrigin}${config.auth.tokenPath}` : undefined;
 
   return {
@@ -329,6 +748,7 @@ export async function startProxyHttpServer(
     port: boundPort,
     mcpUrl,
     healthUrl,
+    apiTargetsUrl,
     ...(tokenUrl ? { tokenUrl } : {}),
     httpServer,
     async close(): Promise<void> {
