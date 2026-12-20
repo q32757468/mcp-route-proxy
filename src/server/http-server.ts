@@ -282,6 +282,11 @@ export async function startProxyHttpServer(
     });
   });
 
+  const findUrlConflict = (targetId: string, url: string) =>
+    router
+      .getTargetsConfig()
+      .find((item) => item.id !== targetId && item.url === url);
+
   const persistAndUpsert = async (
     nextTarget: DownstreamTargetConfig,
     existingPresent: boolean
@@ -319,14 +324,31 @@ export async function startProxyHttpServer(
         const existing = router.getTarget(parsed.target.id);
         if (existing && existing.url === parsed.target.url) {
           return {
+            kind: 'ok' as const,
             statusCode: 200,
             status: 'unchanged' as const,
             target: existing,
             toolsAvailabilityChanged: false
           };
         }
-        return persistAndUpsert(parsed.target, Boolean(existing));
+        const urlConflict = findUrlConflict(parsed.target.id, parsed.target.url);
+        if (urlConflict) {
+          return {
+            kind: 'conflict' as const,
+            message: `Target url "${parsed.target.url}" is already used by target "${urlConflict.id}".`
+          };
+        }
+        const upserted = await persistAndUpsert(parsed.target, Boolean(existing));
+        return {
+          kind: 'ok' as const,
+          ...upserted
+        };
       });
+
+      if (result.kind === 'conflict') {
+        sendApiError(res, 409, result.message);
+        return;
+      }
 
       if (result.toolsAvailabilityChanged) {
         notifyToolListChanged();
@@ -375,13 +397,20 @@ export async function startProxyHttpServer(
       const result = await runSerializedMutation(async () => {
         const existing = router.getTarget(id);
         if (!existing) {
-          return { found: false as const };
+          return { kind: 'not_found' as const };
         }
         if (existing.url === parsed.url) {
           return {
-            found: true as const,
+            kind: 'ok' as const,
             status: 'unchanged' as const,
             target: existing
+          };
+        }
+        const urlConflict = findUrlConflict(id, parsed.url);
+        if (urlConflict) {
+          return {
+            kind: 'conflict' as const,
+            message: `Target url "${parsed.url}" is already used by target "${urlConflict.id}".`
           };
         }
 
@@ -390,14 +419,18 @@ export async function startProxyHttpServer(
           true
         );
         return {
-          found: true as const,
+          kind: 'ok' as const,
           status: upserted.status,
           target: upserted.target
         };
       });
 
-      if (!result.found) {
+      if (result.kind === 'not_found') {
         sendApiError(res, 404, `Target "${id}" not found`);
+        return;
+      }
+      if (result.kind === 'conflict') {
+        sendApiError(res, 409, result.message);
         return;
       }
 

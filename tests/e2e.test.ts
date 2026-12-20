@@ -1051,6 +1051,10 @@ describe('mcp-route-proxy end-to-end', () => {
     cleanups.push(() => alpha.close());
     const beta = await startMockStreamableDownstream('beta');
     cleanups.push(() => beta.close());
+    const gamma = await startMockStreamableDownstream('gamma');
+    cleanups.push(() => gamma.close());
+    const delta = await startMockStreamableDownstream('delta');
+    cleanups.push(() => delta.close());
 
     const tempDir = mkdtempSync(path.join(tmpdir(), 'mcp-route-proxy-api-e2e-'));
     cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
@@ -1190,23 +1194,48 @@ describe('mcp-route-proxy end-to-end', () => {
     });
     expect(getFirstText(callAfterOverwrite)).toBe('pong:beta');
 
-    // 6. Different id pointing to the same URL is allowed
-    const aliasRes = await fetch(proxy1.apiTargetsUrl, {
+    // 6. Different id pointing to an existing URL is rejected with 409
+    const duplicateUrlRes = await fetch(proxy1.apiTargetsUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: 'inst_b', url: beta.url })
     });
-    expect(aliasRes.status).toBe(201);
+    expect(duplicateUrlRes.status).toBe(409);
+    await expect(duplicateUrlRes.json()).resolves.toMatchObject({
+      error: expect.stringContaining('inst_a')
+    });
 
-    // 7. PUT updates inst_b back to alpha.url, and reconnect verifies connectivity
-    const putRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b`, {
+    // Adding inst_b with an unused URL succeeds
+    const addBetaAliasTargetRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_b', url: alpha.url })
+    });
+    expect(addBetaAliasTargetRes.status).toBe(201);
+
+    // 7. Cross-id URL collision on POST upsert and PUT is rejected with 409; same-url PUT is unchanged
+    const upsertConflictRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_b', url: beta.url })
+    });
+    expect(upsertConflictRes.status).toBe(409);
+
+    const putConflictRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: beta.url })
+    });
+    expect(putConflictRes.status).toBe(409);
+
+    const putSameRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: alpha.url })
     });
-    expect(putRes.status).toBe(200);
-    await expect(putRes.json()).resolves.toMatchObject({
-      status: 'updated',
+    expect(putSameRes.status).toBe(200);
+    await expect(putSameRes.json()).resolves.toMatchObject({
+      status: 'unchanged',
       target: { id: 'inst_b', url: alpha.url }
     });
 
@@ -1219,17 +1248,37 @@ describe('mcp-route-proxy end-to-end', () => {
       target: { id: 'inst_b', url: alpha.url, connected: true }
     });
 
-    // 8. Concurrent POST mutations persist both targets without losing updates
-    const [c1, c2] = await Promise.all([
+    // 8. Concurrent POST mutations with same URL let only one succeed (201 vs 409)
+    const [dupC1, dupC2] = await Promise.all([
       fetch(proxy1.apiTargetsUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: 'conc_1', url: alpha.url })
+        body: JSON.stringify({ id: 'race_1', url: gamma.url })
       }),
       fetch(proxy1.apiTargetsUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: 'conc_2', url: beta.url })
+        body: JSON.stringify({ id: 'race_2', url: gamma.url })
+      })
+    ]);
+    expect([dupC1.status, dupC2.status].sort()).toEqual([201, 409]);
+    const winningRaceId = dupC1.status === 201 ? 'race_1' : 'race_2';
+    const delRaceRes = await fetch(`${proxy1.apiTargetsUrl}/${winningRaceId}`, {
+      method: 'DELETE'
+    });
+    expect(delRaceRes.status).toBe(200);
+
+    // Concurrent POST mutations with distinct URLs persist both targets without losing updates
+    const [c1, c2] = await Promise.all([
+      fetch(proxy1.apiTargetsUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'conc_1', url: gamma.url })
+      }),
+      fetch(proxy1.apiTargetsUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'conc_2', url: delta.url })
       })
     ]);
     expect(c1.status).toBe(201);
@@ -1253,7 +1302,7 @@ describe('mcp-route-proxy end-to-end', () => {
     expect(persisted.map((t) => ({ id: t.id, url: t.url }))).toEqual([
       { id: 'inst_a', url: beta.url },
       { id: 'inst_b', url: alpha.url },
-      { id: 'conc_2', url: beta.url }
+      { id: 'conc_2', url: delta.url }
     ]);
 
     const restartedConfig: ProxyConfig = { ...baseConfig, targets: persisted };

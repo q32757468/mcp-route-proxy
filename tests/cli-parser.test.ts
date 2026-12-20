@@ -596,7 +596,7 @@ describe('parseCliArgs', () => {
     expect(staticRun.targetsFile).toBeUndefined();
   });
 
-  it('rejects duplicate ids and invalid param names', () => {
+  it('rejects duplicate ids, duplicate urls, and invalid param names', () => {
     const opts = isolatedOpts();
     expect(() =>
       parseCliArgs(
@@ -609,6 +609,31 @@ describe('parseCliArgs', () => {
         opts
       )
     ).toThrow(CliArgumentError);
+
+    expect(() =>
+      parseCliArgs(
+        [
+          '-t',
+          'alpha=http://127.0.0.1:4001/mcp',
+          '-t',
+          'beta=http://127.0.0.1:4001/mcp'
+        ],
+        opts
+      )
+    ).toThrow(/Duplicate target url/);
+
+    expect(() =>
+      parseCliArgs(
+        [
+          '--targets',
+          JSON.stringify([
+            { id: 'alpha', url: 'http://127.0.0.1:4001/mcp' },
+            { id: 'beta', url: 'http://127.0.0.1:4001/mcp' }
+          ])
+        ],
+        opts
+      )
+    ).toThrow(/Duplicate target url/);
 
     expect(() =>
       parseCliArgs(['-t', 'a=http://127.0.0.1:4001/mcp', '--param', '$bad'], opts)

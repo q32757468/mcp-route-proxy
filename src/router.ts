@@ -79,6 +79,13 @@ export class TargetRouter {
     connector: DownstreamConnector = defaultConnector
   ) {
     for (const target of config.targets) {
+      for (const existing of this.targets.values()) {
+        if (existing.id !== target.id && existing.url === target.url) {
+          throw new Error(
+            `Duplicate target url "${target.url}" (already used by target "${existing.id}")`
+          );
+        }
+      }
       this.targets.set(target.id, target);
       this.knownIds.add(target.id);
     }
@@ -281,6 +288,14 @@ export class TargetRouter {
         action: 'unchanged',
         toolsAvailabilityChanged: false
       };
+    }
+
+    for (const other of this.targets.values()) {
+      if (other.id !== target.id && other.url === target.url) {
+        throw new Error(
+          `Duplicate target url "${target.url}" (already used by target "${other.id}")`
+        );
+      }
     }
 
     this.targets.set(target.id, target);

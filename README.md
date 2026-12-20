@@ -165,8 +165,8 @@ Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontex
   - `GET /api/targets`: List all active targets (`mode`, `targetsFile`, `targets` with `connected` and optional `lastError`).
   - `GET /api/targets/schema`: Return JSON Schemas for `targets.json` and `POST`/`PUT` request bodies.
   - `GET /api/targets/:id`: Inspect a single target.
-  - `POST /api/targets`: Create or upsert (`{ id, url }`; same `id` + same `url` is a no-op `200`, same `id` + different `url` updates `200`, new `id` creates `201`; multiple `id`s may share the same `url`). Returns `409` in static mode.
-  - `PUT /api/targets/:id`: Update an existing target's `{ url }` (`404` if missing, `409` in static mode).
+  - `POST /api/targets`: Create or upsert (`{ id, url }`; same `id` + same `url` is a no-op `200`, same `id` + different unused `url` updates `200`, new `id` + unused `url` creates `201`; returns `409` if `url` is already used by another `id` or in static mode).
+  - `PUT /api/targets/:id`: Update an existing target's `{ url }` (`200 unchanged` for the same `url`, `404` if missing, `409` if `url` is already used by another `id` or in static mode).
   - `DELETE /api/targets/:id`: Remove a target and close its downstream connection (`404` if missing, `409` in static mode).
   - `POST /api/targets/:id/reconnect`: Force reconnect and probe `listTools` on a single target.
 - **OAuth 2.0 Token (when enabled)**: `POST http://<host>:<port>/oauth/token` (`grant_type=client_credentials`)

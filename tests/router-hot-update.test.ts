@@ -236,4 +236,45 @@ describe('TargetRouter runtime hot updates', () => {
 
     await router.close();
   });
+
+  it('rejects duplicate target URLs across different ids in constructor and upsertTarget', async () => {
+    expect(
+      () =>
+        new TargetRouter(
+          {
+            targets: [
+              { id: 'a', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' },
+              { id: 'b', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' }
+            ],
+            routeParamName: 'mcp_instance_id',
+            routeParamDescription: 'Instance ID',
+            timeoutMs: 5_000,
+            eagerConnect: false
+          },
+          silentLogger
+        )
+    ).toThrow(/Duplicate target url/);
+
+    const router = new TargetRouter(
+      {
+        targets: [{ id: 'a', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' }],
+        routeParamName: 'mcp_instance_id',
+        routeParamDescription: 'Instance ID',
+        timeoutMs: 5_000,
+        eagerConnect: false
+      },
+      silentLogger,
+      async (target) => makeMockClient(target.id, target.url)
+    );
+
+    await expect(
+      router.upsertTarget({
+        id: 'b',
+        transportType: 'http',
+        url: 'http://127.0.0.1:4001/mcp'
+      })
+    ).rejects.toThrow(/Duplicate target url/);
+
+    await router.close();
+  });
 });

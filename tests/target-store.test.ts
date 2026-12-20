@@ -31,7 +31,7 @@ describe('TargetStore', () => {
 
     await store.save([
       { id: 'alpha', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' },
-      { id: 'beta', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' }
+      { id: 'beta', transportType: 'http', url: 'http://127.0.0.1:4002/mcp' }
     ]);
 
     const raw = JSON.parse(readFileSync(filePath, 'utf8')) as {
@@ -41,12 +41,12 @@ describe('TargetStore', () => {
     expect(raw.$schema).toBe(TARGETS_SCHEMA_URL);
     expect(raw.targets).toEqual([
       { id: 'alpha', url: 'http://127.0.0.1:4001/mcp' },
-      { id: 'beta', url: 'http://127.0.0.1:4001/mcp' }
+      { id: 'beta', url: 'http://127.0.0.1:4002/mcp' }
     ]);
 
     await expect(store.load()).resolves.toEqual([
       { id: 'alpha', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' },
-      { id: 'beta', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' }
+      { id: 'beta', transportType: 'http', url: 'http://127.0.0.1:4002/mcp' }
     ]);
   });
 
@@ -73,7 +73,7 @@ describe('TargetStore', () => {
     expect(readdirSync(path.dirname(filePath))).toEqual(['targets.json']);
   });
 
-  it('throws clear errors on malformed JSON, invalid schema, or duplicate target IDs', async () => {
+  it('throws clear errors on malformed JSON, invalid schema, duplicate target IDs, or duplicate target URLs', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'mcp-route-proxy-store-err-'));
     tempDirs.push(dir);
 
@@ -99,5 +99,18 @@ describe('TargetStore', () => {
       'utf8'
     );
     await expect(new TargetStore(dupIdsPath).load()).rejects.toThrow(/Duplicate target id/);
+
+    const dupUrlsPath = path.join(dir, 'dup-urls.json');
+    writeFileSync(
+      dupUrlsPath,
+      JSON.stringify({
+        targets: [
+          { id: 'alpha', url: 'http://127.0.0.1:4001/mcp' },
+          { id: 'beta', url: 'http://127.0.0.1:4001/mcp' }
+        ]
+      }),
+      'utf8'
+    );
+    await expect(new TargetStore(dupUrlsPath).load()).rejects.toThrow(/Duplicate target url/);
   });
 });

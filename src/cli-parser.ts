@@ -542,11 +542,19 @@ function buildEffectiveConfig(params: {
   let targetList: DownstreamTargetConfig[] = [];
   if (hasCliTargets) {
     const seenIds = new Set<string>();
+    const seenUrls = new Map<string, string>();
     const addTarget = (target: DownstreamTargetConfig) => {
       if (seenIds.has(target.id)) {
         throw new CliArgumentError(`Duplicate target id "${target.id}"`);
       }
+      const existingIdForUrl = seenUrls.get(target.url);
+      if (existingIdForUrl !== undefined) {
+        throw new CliArgumentError(
+          `Duplicate target url "${target.url}" (already used by target "${existingIdForUrl}")`
+        );
+      }
       seenIds.add(target.id);
+      seenUrls.set(target.url, target.id);
       targetList.push(target);
     };
 

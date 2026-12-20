@@ -398,6 +398,7 @@ export function normalizeTargetList(
 
   const results: DownstreamTargetConfig[] = [];
   const seenIds = new Set<string>();
+  const seenUrls = new Map<string, string>();
 
   const addEntry = (rawId: string, rawUrl: string) => {
     const id = rawId.trim();
@@ -409,11 +410,19 @@ export function normalizeTargetList(
     if (seenIds.has(id)) {
       throw new Error(`Duplicate target id "${id}"`);
     }
+    const url = validateHttpUrl(rawUrl, `target "${id}"`);
+    const existingIdForUrl = seenUrls.get(url);
+    if (existingIdForUrl !== undefined) {
+      throw new Error(
+        `Duplicate target url "${url}" (already used by target "${existingIdForUrl}")`
+      );
+    }
     seenIds.add(id);
+    seenUrls.set(url, id);
     results.push({
       id,
       transportType: 'http',
-      url: validateHttpUrl(rawUrl, `target "${id}"`)
+      url
     });
   };
 
