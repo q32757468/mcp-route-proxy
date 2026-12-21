@@ -289,22 +289,29 @@ export async function startProxyHttpServer(
 
   const persistAndUpsert = async (
     nextTarget: DownstreamTargetConfig,
-    existingPresent: boolean
+    existingPresent: boolean,
+    options: { replaceUrlConflict?: boolean } = {}
   ) => {
     if (targetStore) {
       const current = router.getTargetsConfig();
+      const base = options.replaceUrlConflict
+        ? current.filter(
+            (item) => item.id === nextTarget.id || item.url !== nextTarget.url
+          )
+        : current;
       const nextTargets = existingPresent
-        ? current.map((item) => (item.id === nextTarget.id ? nextTarget : item))
-        : [...current, nextTarget];
+        ? base.map((item) => (item.id === nextTarget.id ? nextTarget : item))
+        : [...base, nextTarget];
       await targetStore.save(nextTargets);
     }
 
-    const outcome = await router.upsertTarget(nextTarget);
+    const outcome = await router.upsertTarget(nextTarget, options);
     return {
       statusCode: outcome.action === 'created' ? 201 : 200,
       status: outcome.action,
       target: router.getTarget(nextTarget.id)!,
-      toolsAvailabilityChanged: outcome.toolsAvailabilityChanged
+      toolsAvailabilityChanged: outcome.toolsAvailabilityChanged,
+      ...(outcome.replacedIds ? { replacedIds: outcome.replacedIds } : {})
     };
   };
 
@@ -324,31 +331,16 @@ export async function startProxyHttpServer(
         const existing = router.getTarget(parsed.target.id);
         if (existing && existing.url === parsed.target.url) {
           return {
-            kind: 'ok' as const,
             statusCode: 200,
             status: 'unchanged' as const,
             target: existing,
             toolsAvailabilityChanged: false
           };
         }
-        const urlConflict = findUrlConflict(parsed.target.id, parsed.target.url);
-        if (urlConflict) {
-          return {
-            kind: 'conflict' as const,
-            message: `Target url "${parsed.target.url}" is already used by target "${urlConflict.id}".`
-          };
-        }
-        const upserted = await persistAndUpsert(parsed.target, Boolean(existing));
-        return {
-          kind: 'ok' as const,
-          ...upserted
-        };
+        return persistAndUpsert(parsed.target, Boolean(existing), {
+          replaceUrlConflict: true
+        });
       });
-
-      if (result.kind === 'conflict') {
-        sendApiError(res, 409, result.message);
-        return;
-      }
 
       if (result.toolsAvailabilityChanged) {
         notifyToolListChanged();
@@ -356,7 +348,8 @@ export async function startProxyHttpServer(
 
       res.status(result.statusCode).json({
         status: result.status,
-        target: result.target
+        target: result.target,
+        ...(result.replacedIds ? { replacedIds: result.replacedIds } : {})
       });
     } catch (error) {
       logger.error(

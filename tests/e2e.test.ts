@@ -1194,41 +1194,51 @@ describe('mcp-route-proxy end-to-end', () => {
     });
     expect(getFirstText(callAfterOverwrite)).toBe('pong:beta');
 
-    // 6. Different id pointing to an existing URL is rejected with 409
-    const duplicateUrlRes = await fetch(proxy1.apiTargetsUrl, {
+    // 6. Different id pointing to an existing URL overwrites the previous entry in dynamic mode
+    const overwriteByUrlRes = await fetch(proxy1.apiTargetsUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: 'inst_b', url: beta.url })
     });
-    expect(duplicateUrlRes.status).toBe(409);
-    await expect(duplicateUrlRes.json()).resolves.toMatchObject({
-      error: expect.stringContaining('inst_a')
+    expect(overwriteByUrlRes.status).toBe(201);
+    await expect(overwriteByUrlRes.json()).resolves.toMatchObject({
+      status: 'created',
+      target: { id: 'inst_b', url: beta.url, connected: false },
+      replacedIds: ['inst_a']
     });
 
-    // Adding inst_b with an unused URL succeeds
-    const addBetaAliasTargetRes = await fetch(proxy1.apiTargetsUrl, {
+    const oldIdAfterOverwrite = await fetch(`${proxy1.apiTargetsUrl}/inst_a`);
+    expect(oldIdAfterOverwrite.status).toBe(404);
+
+    const callReplacedOldId = await mcpClient.callTool({
+      name: 'ping_instance',
+      arguments: { mcp_instance_id: 'inst_a' }
+    });
+    expect(callReplacedOldId.isError).toBe(true);
+
+    const callReplacedNewId = await mcpClient.callTool({
+      name: 'ping_instance',
+      arguments: { mcp_instance_id: 'inst_b' }
+    });
+    expect(getFirstText(callReplacedNewId)).toBe('pong:beta');
+
+    // Adding inst_a back with an unused URL succeeds
+    const addAlphaTargetRes = await fetch(proxy1.apiTargetsUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: 'inst_b', url: alpha.url })
+      body: JSON.stringify({ id: 'inst_a', url: alpha.url })
     });
-    expect(addBetaAliasTargetRes.status).toBe(201);
+    expect(addAlphaTargetRes.status).toBe(201);
 
-    // 7. Cross-id URL collision on POST upsert and PUT is rejected with 409; same-url PUT is unchanged
-    const upsertConflictRes = await fetch(proxy1.apiTargetsUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: 'inst_b', url: beta.url })
-    });
-    expect(upsertConflictRes.status).toBe(409);
-
-    const putConflictRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b`, {
+    // 7. PUT cross-id URL collision is still rejected with 409; same-url PUT is unchanged
+    const putConflictRes = await fetch(`${proxy1.apiTargetsUrl}/inst_a`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: beta.url })
     });
     expect(putConflictRes.status).toBe(409);
 
-    const putSameRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b`, {
+    const putSameRes = await fetch(`${proxy1.apiTargetsUrl}/inst_a`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: alpha.url })
@@ -1236,8 +1246,30 @@ describe('mcp-route-proxy end-to-end', () => {
     expect(putSameRes.status).toBe(200);
     await expect(putSameRes.json()).resolves.toMatchObject({
       status: 'unchanged',
-      target: { id: 'inst_b', url: alpha.url }
+      target: { id: 'inst_a', url: alpha.url }
     });
+
+    // POST upsert with existing id taking over another id's URL overwrites the previous owner
+    const upsertTakeoverRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_a', url: beta.url })
+    });
+    expect(upsertTakeoverRes.status).toBe(200);
+    await expect(upsertTakeoverRes.json()).resolves.toMatchObject({
+      status: 'updated',
+      target: { id: 'inst_a', url: beta.url, connected: false },
+      replacedIds: ['inst_b']
+    });
+    expect((await fetch(`${proxy1.apiTargetsUrl}/inst_b`)).status).toBe(404);
+
+    // Re-add inst_b on alpha so both exist for subsequent checks
+    const reAddInstBRes = await fetch(proxy1.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'inst_b', url: alpha.url })
+    });
+    expect(reAddInstBRes.status).toBe(201);
 
     const reconnectRes = await fetch(`${proxy1.apiTargetsUrl}/inst_b/reconnect`, {
       method: 'POST'
@@ -1248,7 +1280,7 @@ describe('mcp-route-proxy end-to-end', () => {
       target: { id: 'inst_b', url: alpha.url, connected: true }
     });
 
-    // 8. Concurrent POST mutations with same URL let only one succeed (201 vs 409)
+    // 8. Concurrent POST mutations with same URL both return 201 and the later one wins
     const [dupC1, dupC2] = await Promise.all([
       fetch(proxy1.apiTargetsUrl, {
         method: 'POST',
@@ -1261,8 +1293,17 @@ describe('mcp-route-proxy end-to-end', () => {
         body: JSON.stringify({ id: 'race_2', url: gamma.url })
       })
     ]);
-    expect([dupC1.status, dupC2.status].sort()).toEqual([201, 409]);
-    const winningRaceId = dupC1.status === 201 ? 'race_1' : 'race_2';
+    expect([dupC1.status, dupC2.status]).toEqual([201, 201]);
+    const dupBodies = (await Promise.all([dupC1.json(), dupC2.json()])) as Array<{
+      target: { id: string };
+      replacedIds?: string[];
+    }>;
+    const winnerBody = dupBodies.find((body) => body.replacedIds && body.replacedIds.length > 0);
+    expect(winnerBody).toBeDefined();
+    const winningRaceId = winnerBody!.target.id;
+    const losingRaceId = winningRaceId === 'race_1' ? 'race_2' : 'race_1';
+    expect(winnerBody!.replacedIds).toEqual([losingRaceId]);
+    expect((await fetch(`${proxy1.apiTargetsUrl}/${losingRaceId}`)).status).toBe(404);
     const delRaceRes = await fetch(`${proxy1.apiTargetsUrl}/${winningRaceId}`, {
       method: 'DELETE'
     });

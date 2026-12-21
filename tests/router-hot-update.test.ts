@@ -277,4 +277,86 @@ describe('TargetRouter runtime hot updates', () => {
 
     await router.close();
   });
+
+  it('replaces conflicting URL target when replaceUrlConflict is true', async () => {
+    const clients = new Map<string, ReturnType<typeof makeMockClient>>();
+    const router = new TargetRouter(
+      {
+        targets: [
+          { id: 'a', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' }
+        ],
+        routeParamName: 'mcp_instance_id',
+        routeParamDescription: 'Instance ID',
+        timeoutMs: 5_000,
+        eagerConnect: false
+      },
+      silentLogger,
+      async (target) => {
+        const client = makeMockClient(target.id, target.url);
+        clients.set(target.id, client);
+        return client;
+      }
+    );
+
+    await router.initialize();
+    await router.routeToolCall('echo', { mcp_instance_id: 'a' });
+    const clientA = clients.get('a')!;
+    expect(clientA.closeCalls).toBe(0);
+
+    // Replacing the only target with a new id pointing to the same URL
+    const replaceRes = await router.upsertTarget(
+      {
+        id: 'b',
+        transportType: 'http',
+        url: 'http://127.0.0.1:4001/mcp'
+      },
+      { replaceUrlConflict: true }
+    );
+    expect(replaceRes).toEqual({
+      action: 'created',
+      toolsAvailabilityChanged: false,
+      replacedIds: ['a']
+    });
+    expect(clientA.closeCalls).toBe(1);
+    expect(router.getTarget('a')).toBeUndefined();
+    expect(router.getTarget('b')).toMatchObject({
+      id: 'b',
+      url: 'http://127.0.0.1:4001/mcp',
+      connected: false
+    });
+
+    const toolsAfterReplace = await router.getInjectedTools();
+    expect(toolsAfterReplace).toHaveLength(1);
+
+    const oldIdCall = await router.routeToolCall('echo', { mcp_instance_id: 'a' });
+    expect(oldIdCall.isError).toBe(true);
+
+    const newIdCall = await router.routeToolCall('echo', { mcp_instance_id: 'b' });
+    expect(newIdCall.isError).toBeFalsy();
+
+    // Updating an existing target to a URL owned by another target removes the other target
+    await router.upsertTarget({
+      id: 'c',
+      transportType: 'http',
+      url: 'http://127.0.0.1:4002/mcp'
+    });
+    const clientB = clients.get('b')!;
+    const takeoverRes = await router.upsertTarget(
+      {
+        id: 'c',
+        transportType: 'http',
+        url: 'http://127.0.0.1:4001/mcp'
+      },
+      { replaceUrlConflict: true }
+    );
+    expect(takeoverRes).toEqual({
+      action: 'updated',
+      toolsAvailabilityChanged: false,
+      replacedIds: ['b']
+    });
+    expect(clientB.closeCalls).toBe(1);
+    expect(router.targetIds).toEqual(['c']);
+
+    await router.close();
+  });
 });

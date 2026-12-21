@@ -269,9 +269,13 @@ export class TargetRouter {
     );
   }
 
-  async upsertTarget(target: DownstreamTargetConfig): Promise<{
+  async upsertTarget(
+    target: DownstreamTargetConfig,
+    options: { replaceUrlConflict?: boolean } = {}
+  ): Promise<{
     action: 'created' | 'unchanged' | 'updated';
     toolsAvailabilityChanged: boolean;
+    replacedIds?: string[];
   }> {
     if (this.closed) {
       throw new Error('Router is closed');
@@ -290,11 +294,29 @@ export class TargetRouter {
       };
     }
 
+    const urlConflicts: DownstreamTargetConfig[] = [];
     for (const other of this.targets.values()) {
       if (other.id !== target.id && other.url === target.url) {
-        throw new Error(
-          `Duplicate target url "${target.url}" (already used by target "${other.id}")`
-        );
+        if (!options.replaceUrlConflict) {
+          throw new Error(
+            `Duplicate target url "${target.url}" (already used by target "${other.id}")`
+          );
+        }
+        urlConflicts.push(other);
+      }
+    }
+
+    const clientsToEvict: Array<{ id: string; client: DownstreamClient }> = [];
+    const replacedIds: string[] = [];
+    for (const conflict of urlConflicts) {
+      replacedIds.push(conflict.id);
+      this.targets.delete(conflict.id);
+      this.knownIds.delete(conflict.id);
+      this.lastErrors.delete(conflict.id);
+      this.inFlightConnects.delete(conflict.id);
+      const conflictClient = this.clients.get(conflict.id);
+      if (conflictClient) {
+        clientsToEvict.push({ id: conflict.id, client: conflictClient });
       }
     }
 
@@ -305,7 +327,7 @@ export class TargetRouter {
 
     const oldClient = this.clients.get(target.id);
     if (oldClient) {
-      await this.evictClient(target.id, oldClient);
+      clientsToEvict.push({ id: target.id, client: oldClient });
     }
 
     if (this.cachedTools === null) {
@@ -313,9 +335,16 @@ export class TargetRouter {
       this.inFlightToolsFetch = null;
     }
 
+    if (clientsToEvict.length > 0) {
+      await Promise.all(
+        clientsToEvict.map(({ id, client }) => this.evictClient(id, client))
+      );
+    }
+
     return {
       action: existing ? 'updated' : 'created',
-      toolsAvailabilityChanged: prevCount === 0
+      toolsAvailabilityChanged: prevCount === 0,
+      ...(replacedIds.length > 0 ? { replacedIds } : {})
     };
   }
 
