@@ -58,7 +58,6 @@ export interface ProxyConfig {
   routeParamDescription: string;
   allowedHosts?: string[];
   timeoutMs: number;
-  eagerConnect: boolean;
   targetsFile?: string;
   targets: DownstreamTargetConfig[];
   auth?: OAuthAuthConfig;

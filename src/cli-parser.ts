@@ -53,9 +53,9 @@ export {
 export function getHelpText(): string {
   return `Usage: mcp-route-proxy [command] [options]
 
-Unified Streamable HTTP MCP proxy server that converges multiple homogeneous MCP instances
-behind one fixed MCP URL, routes tool calls via an injected required parameter, and supports
-optional self-issued OAuth 2.0 (client_credentials) authentication.
+Unified Streamable HTTP MCP proxy server that converges multiple MCP instances (including
+heterogeneous tool sets) behind one fixed MCP URL, routes tool calls via an injected required
+parameter, and supports optional self-issued OAuth 2.0 (client_credentials) authentication.
 
 Commands:
   mcp-route-proxy [options]                    Start the MCP proxy server
@@ -81,7 +81,6 @@ Options:
       --allowed-hosts <csv>      Allowed Host header values (recommended when binding 0.0.0.0/::;
                                  also overrides automatic localhost Host header validation)
       --timeout <ms>             Downstream connect/request timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
-      --eager                    Connect to all downstream targets eagerly at startup (default: lazy)
       --oauth-client <id:sec>    Authorized OAuth 2.0 client_id:client_secret pair (repeatable)
       --oauth-token-path <path>  Self-issued OAuth 2.0 token endpoint path (default: ${DEFAULT_OAUTH_TOKEN_PATH})
       --oauth-token-ttl <sec>    Issued Bearer token lifetime in seconds (default: ${DEFAULT_OAUTH_TOKEN_TTL_SECONDS})
@@ -111,7 +110,7 @@ Environment Variables (optional overrides):
   MCP_ROUTE_PROXY_HOST, MCP_ROUTE_PROXY_PORT,
   MCP_ROUTE_PROXY_PATH, MCP_ROUTE_PROXY_STATELESS, MCP_ROUTE_PROXY_PARAM,
   MCP_ROUTE_PROXY_PARAM_DESCRIPTION, MCP_ROUTE_PROXY_ALLOWED_HOSTS,
-  MCP_ROUTE_PROXY_TIMEOUT, MCP_ROUTE_PROXY_EAGER, MCP_ROUTE_PROXY_TARGETS,
+  MCP_ROUTE_PROXY_TIMEOUT, MCP_ROUTE_PROXY_TARGETS,
   MCP_ROUTE_PROXY_OAUTH_CLIENTS, MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH,
   MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL, MCP_ROUTE_PROXY_OAUTH_ISSUER,
   MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET, MCP_ROUTE_PROXY_OAUTH_SCOPES,
@@ -200,7 +199,6 @@ const SERVER_PARSE_OPTIONS = {
   'param-description': { type: 'string' },
   'allowed-hosts': { type: 'string' },
   timeout: { type: 'string' },
-  eager: { type: 'boolean' },
   'oauth-client': { type: 'string', multiple: true },
   'oauth-token-path': { type: 'string' },
   'oauth-token-ttl': { type: 'string' },
@@ -661,10 +659,6 @@ function buildEffectiveConfig(params: {
       ? true
       : (envStateless ?? fileConfig?.stateless ?? false);
 
-  const envEager = parseEnvBoolean(env.MCP_ROUTE_PROXY_EAGER, 'MCP_ROUTE_PROXY_EAGER');
-  const eagerConnect =
-    values.eager === true ? true : (envEager ?? fileConfig?.eagerConnect ?? false);
-
   const cliOAuthClients: OAuthClientConfig[] = Array.isArray(values['oauth-client'])
     ? values['oauth-client']
         .filter((spec): spec is string => typeof spec === 'string')
@@ -786,7 +780,6 @@ function buildEffectiveConfig(params: {
       routeParamDescription,
       allowedHosts: allowedHosts && allowedHosts.length > 0 ? allowedHosts : undefined,
       timeoutMs,
-      eagerConnect,
       ...(targetsFileLocation.explicitTargetsFile !== undefined
         ? { targetsFile: targetsFileLocation.explicitTargetsFile }
         : {}),

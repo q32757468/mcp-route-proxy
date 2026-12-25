@@ -47,7 +47,6 @@ describe('config schema and JSON schema file', () => {
       routeParamDescription: parsed.routeParamDescription,
       allowedHosts: parsed.allowedHosts,
       timeoutMs: parsed.timeoutMs,
-      eagerConnect: parsed.eagerConnect,
       targets: [
         { id: 'prod', transportType: 'http', url: 'http://127.0.0.1:4001/mcp' },
         { id: 'staging', transportType: 'http', url: 'http://127.0.0.1:4002/mcp' }
@@ -113,7 +112,6 @@ describe('config schema and JSON schema file', () => {
       routeParamDescription: parsed.routeParamDescription,
       allowedHosts: parsed.allowedHosts,
       timeoutMs: parsed.timeoutMs,
-      eagerConnect: parsed.eagerConnect,
       targets: [],
       auth: parsed.auth
         ? {
@@ -145,7 +143,6 @@ describe('config schema and JSON schema file', () => {
         routeParamName: 'mcp_instance_id',
         routeParamDescription: 'desc',
         timeoutMs: 10_000,
-        eagerConnect: false,
         targets: []
       })
     ).toThrow(/reserved for management API/);
@@ -159,7 +156,6 @@ describe('config schema and JSON schema file', () => {
         routeParamName: 'mcp_instance_id',
         routeParamDescription: 'desc',
         timeoutMs: 10_000,
-        eagerConnect: false,
         targets: []
       })
     ).toThrow(/reserved for management API/);
@@ -173,7 +169,6 @@ describe('config schema and JSON schema file', () => {
         routeParamName: 'mcp_instance_id',
         routeParamDescription: 'desc',
         timeoutMs: 10_000,
-        eagerConnect: false,
         targets: [],
         auth: {
           tokenPath: '/api/token',

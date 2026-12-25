@@ -192,7 +192,7 @@ export const TargetEntrySchema = z
       .regex(/^https?:\/\//i, 'Target URL must use http:// or https://')
       .describe('Downstream MCP Streamable HTTP endpoint URL (http:// or https://).')
   })
-  .describe('Downstream homogeneous MCP Streamable HTTP target.');
+  .describe('Downstream MCP Streamable HTTP target.');
 
 export const TargetsRecordSchema = z
   .record(
@@ -228,7 +228,7 @@ export const TargetsFileSchema = z
     targets: z
       .array(TargetEntrySchema)
       .default([])
-      .describe('Persisted dynamic downstream homogeneous MCP Streamable HTTP targets.')
+      .describe('Persisted dynamic downstream MCP Streamable HTTP targets.')
   })
   .meta({
     title: 'mcp-route-proxy targets configuration',
@@ -300,12 +300,6 @@ export const ProxyConfigFileSchema = z
       .min(1)
       .default(DEFAULT_TIMEOUT_MS)
       .describe('Downstream connect and request timeout in milliseconds.'),
-    eagerConnect: z
-      .boolean()
-      .default(false)
-      .describe(
-        'When true, connects to all downstream targets eagerly at startup instead of lazily on first request.'
-      ),
     targetsFile: z
       .string()
       .trim()
@@ -318,7 +312,7 @@ export const ProxyConfigFileSchema = z
       .union([z.array(TargetEntrySchema), TargetsRecordSchema])
       .optional()
       .describe(
-        'Optional static downstream homogeneous MCP Streamable HTTP targets (array of {id, url} or object map {"id": "url"}). When non-empty, static mode takes precedence over the dynamic targets file.'
+        'Optional static downstream MCP Streamable HTTP targets (array of {id, url} or object map {"id": "url"}). When non-empty, static mode takes precedence over the dynamic targets file.'
       ),
     auth: OAuthAuthFileSchema.optional()
   })
@@ -479,7 +473,6 @@ export function createDefaultConfigTemplate(): ProxyConfigFileInput {
     routeParamDescription: DEFAULT_ROUTE_PARAM_DESCRIPTION,
     allowedHosts: ['127.0.0.1', 'localhost'],
     timeoutMs: DEFAULT_TIMEOUT_MS,
-    eagerConnect: false,
     auth: {
       enabled: true,
       tokenPath: DEFAULT_OAUTH_TOKEN_PATH,

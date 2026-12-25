@@ -58,18 +58,13 @@
       "minimum": 1,
       "maximum": 9007199254740991
     },
-    "eagerConnect": {
-      "default": false,
-      "description": "When true, connects to all downstream targets eagerly at startup instead of lazily on first request.",
-      "type": "boolean"
-    },
     "targetsFile": {
       "description": "Optional path to the standalone JSON file storing dynamic downstream targets (defaults to targets.json in the config file directory, or ~/.mcp-route-proxy/targets.json).",
       "type": "string",
       "minLength": 1
     },
     "targets": {
-      "description": "Optional static downstream homogeneous MCP Streamable HTTP targets (array of {id, url} or object map {\"id\": \"url\"}). When non-empty, static mode takes precedence over the dynamic targets file.",
+      "description": "Optional static downstream MCP Streamable HTTP targets (array of {id, url} or object map {\"id\": \"url\"}). When non-empty, static mode takes precedence over the dynamic targets file.",
       "anyOf": [
         {
           "type": "array",
@@ -93,7 +88,7 @@
               "url"
             ],
             "additionalProperties": false,
-            "description": "Downstream homogeneous MCP Streamable HTTP target."
+            "description": "Downstream MCP Streamable HTTP target."
           }
         },
         {

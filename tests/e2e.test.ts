@@ -15,7 +15,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import {
   CallToolRequestSchema,
   isInitializeRequest,
-  ListToolsRequestSchema
+  ListToolsRequestSchema,
+  ToolListChangedNotificationSchema
 } from '@modelcontextprotocol/sdk/types.js';
 import type { Request, Response } from 'express';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -272,7 +273,6 @@ describe('mcp-route-proxy end-to-end', () => {
       routeParamName: 'mcp_instance_id',
       routeParamDescription: 'Target MCP instance ID',
       timeoutMs: 10_000,
-      eagerConnect: false,
       targets: [
         { id: 'alpha', transportType: 'http', url: alpha.url },
         { id: 'beta', transportType: 'http', url: beta.url }
@@ -372,7 +372,6 @@ describe('mcp-route-proxy end-to-end', () => {
       routeParamName: 'mcp_instance_id',
       routeParamDescription: 'Target instance ID',
       timeoutMs: 10_000,
-      eagerConnect: true,
       targets: [{ id: 'alpha', transportType: 'http', url: alpha.url }]
     };
 
@@ -450,7 +449,6 @@ describe('mcp-route-proxy end-to-end', () => {
       routeParamName: 'mcp_instance_id',
       routeParamDescription: 'Target instance ID',
       timeoutMs: 10_000,
-      eagerConnect: false,
       targets: [
         { id: 'alpha', transportType: 'http', url: alpha.url },
         { id: 'beta', transportType: 'http', url: beta.url }
@@ -931,7 +929,6 @@ describe('mcp-route-proxy end-to-end', () => {
       routeParamName: 'id',
       routeParamDescription: 'Target ID',
       timeoutMs: 5_000,
-      eagerConnect: false,
       targets: [{ id: 'conflict', transportType: 'http', url: conflictTarget.url }]
     };
 
@@ -1069,7 +1066,6 @@ describe('mcp-route-proxy end-to-end', () => {
       routeParamName: 'mcp_instance_id',
       routeParamDescription: 'Target instance ID',
       timeoutMs: 10_000,
-      eagerConnect: false,
       targets: []
     };
 
@@ -1148,7 +1144,7 @@ describe('mcp-route-proxy end-to-end', () => {
         id: 'inst_a',
         transportType: 'http',
         url: alpha.url,
-        connected: false
+        connected: true
       }
     });
 
@@ -1185,7 +1181,7 @@ describe('mcp-route-proxy end-to-end', () => {
     expect(overwriteRes.status).toBe(200);
     await expect(overwriteRes.json()).resolves.toMatchObject({
       status: 'updated',
-      target: { id: 'inst_a', url: beta.url, connected: false }
+      target: { id: 'inst_a', url: beta.url, connected: true }
     });
 
     const callAfterOverwrite = await mcpClient.callTool({
@@ -1203,7 +1199,7 @@ describe('mcp-route-proxy end-to-end', () => {
     expect(overwriteByUrlRes.status).toBe(201);
     await expect(overwriteByUrlRes.json()).resolves.toMatchObject({
       status: 'created',
-      target: { id: 'inst_b', url: beta.url, connected: false },
+      target: { id: 'inst_b', url: beta.url, connected: true },
       replacedIds: ['inst_a']
     });
 
@@ -1258,7 +1254,7 @@ describe('mcp-route-proxy end-to-end', () => {
     expect(upsertTakeoverRes.status).toBe(200);
     await expect(upsertTakeoverRes.json()).resolves.toMatchObject({
       status: 'updated',
-      target: { id: 'inst_a', url: beta.url, connected: false },
+      target: { id: 'inst_a', url: beta.url, connected: true },
       replacedIds: ['inst_b']
     });
     expect((await fetch(`${proxy1.apiTargetsUrl}/inst_b`)).status).toBe(404);
@@ -1570,5 +1566,306 @@ describe('mcp-route-proxy end-to-end', () => {
       targets: Array<{ id: string; url: string }>;
     };
     expect(savedAfterStatic.targets).toEqual([{ id: 'dyn_one', url: alpha.url }]);
+  });
+
+  it('rejects unreachable or conflicting targets on POST/PUT without persisting, merges heterogeneous tools, notifies list_changed, and provides soft hints', async () => {
+    const startCustomDownstream = async (
+      instanceId: string,
+      tools: Array<{ name: string; description?: string; inputSchema: Record<string, unknown> }>
+    ) => {
+      const app = createMcpExpressApp({ host: '127.0.0.1' });
+      const sessions = new Map<
+        string,
+        { server: Server; transport: StreamableHTTPServerTransport }
+      >();
+
+      app.post('/mcp', async (req: Request, res: Response) => {
+        const sid = req.headers['mcp-session-id'];
+        if (typeof sid === 'string') {
+          const session = sessions.get(sid);
+          if (!session) {
+            res.status(404).end();
+            return;
+          }
+          await session.transport.handleRequest(req, res, req.body);
+          return;
+        }
+        const server = new Server(
+          { name: `custom-${instanceId}`, version: '1.0.0' },
+          { capabilities: { tools: {} } }
+        );
+        server.setRequestHandler(ListToolsRequestSchema, async () => ({
+          tools: tools.map((tool) => ({
+            ...tool,
+            inputSchema: tool.inputSchema as { type: 'object'; properties?: Record<string, object> }
+          }))
+        }));
+        server.setRequestHandler(CallToolRequestSchema, async (reqCall) => {
+          const exists = tools.some((t) => t.name === reqCall.params.name);
+          if (!exists) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: `Unknown tool: ${reqCall.params.name}` }]
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `${instanceId}:${reqCall.params.name}:${JSON.stringify(reqCall.params.arguments ?? {})}`
+              }
+            ]
+          };
+        });
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          onsessioninitialized: (id) => {
+            sessions.set(id, { server, transport });
+          },
+          onsessionclosed: (id) => {
+            sessions.delete(id);
+          }
+        });
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+      });
+
+      app.get('/mcp', async (req: Request, res: Response) => {
+        const sid = req.headers['mcp-session-id'];
+        const session = typeof sid === 'string' ? sessions.get(sid) : undefined;
+        if (!session) {
+          res.status(404).end();
+          return;
+        }
+        await session.transport.handleRequest(req, res);
+      });
+
+      app.delete('/mcp', async (req: Request, res: Response) => {
+        const sid = req.headers['mcp-session-id'];
+        const session = typeof sid === 'string' ? sessions.get(sid) : undefined;
+        if (!session) {
+          res.status(404).end();
+          return;
+        }
+        await session.transport.handleRequest(req, res);
+      });
+
+      const httpServer = await new Promise<NodeHttpServer>((resolve, reject) => {
+        const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+        srv.once('error', reject);
+      });
+      const port = (httpServer.address() as AddressInfo).port;
+      return {
+        url: `http://127.0.0.1:${port}/mcp`,
+        close: async () => {
+          await Promise.allSettled(
+            Array.from(sessions.values()).map((s) =>
+              Promise.allSettled([s.transport.close(), s.server.close()])
+            )
+          );
+          await new Promise<void>((resolve) => {
+            httpServer.close(() => resolve());
+            httpServer.closeAllConnections?.();
+          });
+        }
+      };
+    };
+
+    const dsA = await startCustomDownstream('a', [
+      {
+        name: 'shared',
+        description: 'Same op',
+        inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'] }
+      },
+      {
+        name: 'only_a',
+        description: 'Only A op',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'diff_op',
+        description: 'Does A thing',
+        inputSchema: {
+          type: 'object',
+          properties: { a_arg: { type: 'string' } },
+          required: ['a_arg']
+        }
+      }
+    ]);
+    cleanups.push(() => dsA.close());
+
+    const dsB = await startCustomDownstream('b', [
+      {
+        name: 'shared',
+        description: 'Same op',
+        inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'] }
+      },
+      {
+        name: 'only_b',
+        description: 'Only B op',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'diff_op',
+        description: 'Does B thing',
+        inputSchema: {
+          type: 'object',
+          properties: { b_arg: { type: 'number' } },
+          required: ['b_arg']
+        }
+      }
+    ]);
+    cleanups.push(() => dsB.close());
+
+    const dsConflict = await startCustomDownstream('conflict', [
+      {
+        name: 'bad_tool',
+        inputSchema: {
+          type: 'object',
+          properties: { mcp_instance_id: { type: 'string' } }
+        }
+      }
+    ]);
+    cleanups.push(() => dsConflict.close());
+
+    const deadPort = await allocateFreePort();
+    const deadUrl = `http://127.0.0.1:${deadPort}/mcp`;
+
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'mcp-route-proxy-hetero-e2e-'));
+    cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
+    const targetStore = new TargetStore(path.join(tempDir, 'targets.json'));
+
+    const config: ProxyConfig = {
+      host: '127.0.0.1',
+      port: 0,
+      mcpPath: '/mcp',
+      stateless: false,
+      routeParamName: 'mcp_instance_id',
+      routeParamDescription: 'Target instance ID',
+      timeoutMs: 3_000,
+      targets: []
+    };
+
+    const router = new TargetRouter(config, silentLogger);
+    await router.initialize();
+    const proxy = await startProxyHttpServer(config, router, silentLogger, {
+      targetsMode: 'dynamic',
+      targetStore
+    });
+    cleanups.push(() => proxy.close());
+
+    // Offline target rejected on POST without persisting
+    const offlinePost = await fetch(proxy.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'dead', url: deadUrl })
+    });
+    expect(offlinePost.status).toBe(502);
+    await expect(targetStore.load()).resolves.toEqual([]);
+    expect(router.targetIds).toEqual([]);
+
+    // Conflicting routeParam target rejected with 409 without persisting
+    const conflictPost = await fetch(proxy.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'bad', url: dsConflict.url })
+    });
+    expect(conflictPost.status).toBe(409);
+    await expect(targetStore.load()).resolves.toEqual([]);
+
+    // Add A (online)
+    const addA = await fetch(proxy.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'a', url: dsA.url })
+    });
+    expect(addA.status).toBe(201);
+
+    // PUT offline URL rejected with 502 and leaves A intact
+    const badPut = await fetch(`${proxy.apiTargetsUrl}/a`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: deadUrl })
+    });
+    expect(badPut.status).toBe(502);
+    expect(router.getTarget('a')?.url).toBe(dsA.url);
+    expect(router.getTarget('a')?.connected).toBe(true);
+    await expect(targetStore.load()).resolves.toEqual([
+      { id: 'a', transportType: 'http', url: dsA.url }
+    ]);
+
+    // Connect MCP client listening for notifications/tools/list_changed
+    let listChangedResolve!: () => void;
+    const listChangedPromise = new Promise<void>((resolve) => {
+      listChangedResolve = resolve;
+    });
+    let listChangedCount = 0;
+    const client = new Client({ name: 'hetero-client', version: '1.0.0' });
+    client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+      listChangedCount += 1;
+      listChangedResolve();
+    });
+    const transport = new StreamableHTTPClientTransport(new URL(proxy.mcpUrl));
+    await client.connect(transport);
+    cleanups.push(() => client.close());
+    // Give the Streamable HTTP GET SSE stream a moment to attach before mutating targets.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Add B (online) -> triggers heterogeneous merge and list_changed notification
+    const addB = await fetch(proxy.apiTargetsUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'b', url: dsB.url })
+    });
+    expect(addB.status).toBe(201);
+
+    await Promise.race([
+      listChangedPromise,
+      new Promise<void>((_res, rej) =>
+        setTimeout(() => rej(new Error('Timed out waiting for tools/list_changed')), 2_000)
+      )
+    ]);
+    expect(listChangedCount).toBeGreaterThanOrEqual(1);
+
+    const listed = await client.listTools();
+    expect(listed.tools.map((t) => t.name)).toEqual([
+      'shared',
+      'only_a',
+      'diff_op',
+      'only_b'
+    ]);
+    const shared = listed.tools.find((t) => t.name === 'shared')!;
+    const onlyA = listed.tools.find((t) => t.name === 'only_a')!;
+    const onlyB = listed.tools.find((t) => t.name === 'only_b')!;
+    const diffOp = listed.tools.find((t) => t.name === 'diff_op')!;
+
+    expect(shared.description).toBe('Same op');
+    expect(onlyA.description).toContain('Available only on instances: a.');
+    expect(onlyB.description).toContain('Available only on instances: b.');
+    expect(diffOp.description).toContain('- [a]: Does A thing');
+    expect(diffOp.description).toContain('- [b]: Does B thing');
+    expect(diffOp.inputSchema.required).toEqual(['mcp_instance_id']);
+    expect(diffOp.inputSchema.properties).toHaveProperty('a_arg');
+    expect(diffOp.inputSchema.properties).toHaveProperty('b_arg');
+
+    // Soft hint returned when calling B-only tool on A
+    const softHintCall = await client.callTool({
+      name: 'only_b',
+      arguments: { mcp_instance_id: 'a' }
+    });
+    expect(softHintCall.isError).toBe(true);
+    const contentItems = (softHintCall as { content?: Array<{ type: string; text?: string }> })
+      .content ?? [];
+    expect(contentItems.some((item) => item.text?.includes('Known available instance(s): b.'))).toBe(
+      true
+    );
+
+    // Valid call on B succeeds
+    const validCall = await client.callTool({
+      name: 'only_b',
+      arguments: { mcp_instance_id: 'b' }
+    });
+    expect(validCall.isError).toBeFalsy();
+    expect(getFirstText(validCall)).toBe('b:only_b:{}');
   });
 });

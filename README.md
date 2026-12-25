@@ -1,6 +1,6 @@
 # mcp-route-proxy
 
-Unified MCP multiplexer/proxy server that converges multiple homogeneous Streamable HTTP MCP instances behind a single MCP endpoint, routes every tool call via an injected required parameter (default: `mcp_instance_id`), and optionally protects the proxy endpoint with self-issued OAuth 2.0 (`client_credentials`) authentication.
+Unified MCP multiplexer/proxy server that converges multiple Streamable HTTP MCP instances (including heterogeneous tool sets) behind a single MCP endpoint, routes every tool call via an injected required parameter (default: `mcp_instance_id`), and optionally protects the proxy endpoint with self-issued OAuth 2.0 (`client_credentials`) authentication.
 
 ## Features
 
@@ -63,7 +63,6 @@ Example config (see [mcp-route-proxy.example.json](mcp-route-proxy.example.json)
   "stateless": false,
   "routeParamName": "mcp_instance_id",
   "timeoutMs": 30000,
-  "eagerConnect": false,
   "targets": {
     "prod": "http://127.0.0.1:4001/mcp",
     "staging": "http://127.0.0.1:4002/mcp"
@@ -143,7 +142,6 @@ Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontex
 - `--param-description <text>`: Custom description for the injected routing parameter.
 - `--allowed-hosts <csv>`: Comma-separated allowed `Host` header values (recommended when binding `0.0.0.0` / `::`; also overrides automatic localhost `Host` validation).
 - `--timeout <ms>`: Downstream connect/request timeout in milliseconds (default: `30000`).
-- `--eager`: Connect to all downstream targets eagerly at startup (default: lazy).
 - `--oauth-client <id:secret>`: Authorized OAuth 2.0 `client_id:client_secret` pair (repeatable).
 - `--oauth-token-path <path>`: Self-issued OAuth 2.0 token endpoint path (default: `/oauth/token`).
 - `--oauth-token-ttl <seconds>`: Access token lifetime in seconds (default: `3600`).
@@ -156,7 +154,7 @@ Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontex
 
 ### Environment Variables
 
-- `MCP_ROUTE_PROXY_CONFIG`, `MCP_ROUTE_PROXY_TARGETS_FILE`, `MCP_ROUTE_PROXY_HOST`, `MCP_ROUTE_PROXY_PORT`, `MCP_ROUTE_PROXY_PATH`, `MCP_ROUTE_PROXY_STATELESS`, `MCP_ROUTE_PROXY_PARAM`, `MCP_ROUTE_PROXY_PARAM_DESCRIPTION`, `MCP_ROUTE_PROXY_ALLOWED_HOSTS`, `MCP_ROUTE_PROXY_TIMEOUT`, `MCP_ROUTE_PROXY_EAGER`, `MCP_ROUTE_PROXY_TARGETS`, `MCP_ROUTE_PROXY_OAUTH_CLIENTS`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL`, `MCP_ROUTE_PROXY_OAUTH_ISSUER`, `MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET`, `MCP_ROUTE_PROXY_OAUTH_SCOPES`, `MCP_ROUTE_PROXY_NO_AUTH`.
+- `MCP_ROUTE_PROXY_CONFIG`, `MCP_ROUTE_PROXY_TARGETS_FILE`, `MCP_ROUTE_PROXY_HOST`, `MCP_ROUTE_PROXY_PORT`, `MCP_ROUTE_PROXY_PATH`, `MCP_ROUTE_PROXY_STATELESS`, `MCP_ROUTE_PROXY_PARAM`, `MCP_ROUTE_PROXY_PARAM_DESCRIPTION`, `MCP_ROUTE_PROXY_ALLOWED_HOSTS`, `MCP_ROUTE_PROXY_TIMEOUT`, `MCP_ROUTE_PROXY_TARGETS`, `MCP_ROUTE_PROXY_OAUTH_CLIENTS`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_PATH`, `MCP_ROUTE_PROXY_OAUTH_TOKEN_TTL`, `MCP_ROUTE_PROXY_OAUTH_ISSUER`, `MCP_ROUTE_PROXY_OAUTH_SIGNING_SECRET`, `MCP_ROUTE_PROXY_OAUTH_SCOPES`, `MCP_ROUTE_PROXY_NO_AUTH`.
 
 ### HTTP Endpoints & Agent Behavior
 
@@ -165,14 +163,19 @@ Then pass `Authorization: Bearer <access_token>` to `/mcp` (or use `@modelcontex
   - `GET /api/targets`: List all active targets (`mode`, `targetsFile`, `targets` with `connected` and optional `lastError`).
   - `GET /api/targets/schema`: Return JSON Schemas for `targets.json` and `POST`/`PUT` request bodies.
   - `GET /api/targets/:id`: Inspect a single target.
-  - `POST /api/targets`: Create or upsert (`{ id, url }`; same `id` + same `url` is a no-op `200`, same `id` + different `url` updates `200`, new `id` creates `201`; in dynamic mode, if `url` is already used by another `id`, the previous entry is overwritten/removed and returned in `replacedIds`; returns `409` in static mode).
-  - `PUT /api/targets/:id`: Update an existing target's `{ url }` (`200 unchanged` for the same `url`, `404` if missing, `409` if `url` is already used by another `id` or in static mode).
-  - `DELETE /api/targets/:id`: Remove a target and close its downstream connection (`404` if missing, `409` in static mode).
-  - `POST /api/targets/:id/reconnect`: Force reconnect and probe `listTools` on a single target.
+  - `POST /api/targets`: Create or upsert (`{ id, url }`; probes the target online via `connect + listTools` and checks for routing parameter conflicts before saving; returns `502` if unreachable and `409` on parameter collision without persisting; same `id` + same `url` is a no-op `200`, same `id` + different `url` updates `200`, new `id` creates `201`; in dynamic mode, if `url` is already used by another `id`, the previous entry is overwritten/removed and returned in `replacedIds`; returns `409` in static mode).
+  - `PUT /api/targets/:id`: Update an existing target's `{ url }` (probes the new URL before saving; returns `502` if unreachable without persisting, `200 unchanged` for the same `url`, `404` if missing, `409` if `url` is already used by another `id`, on routing parameter collision, or in static mode).
+  - `DELETE /api/targets/:id`: Remove a target, close its downstream connection, and recompute merged tools (`404` if missing, `409` in static mode).
+  - `POST /api/targets/:id/reconnect`: Force reconnect, re-probe `listTools` (preserving the previous snapshot on failure with `lastError`), and recompute merged tools.
 - **OAuth 2.0 Token (when enabled)**: `POST http://<host>:<port>/oauth/token` (`grant_type=client_credentials`)
 - **OAuth Discovery (when enabled)**: `GET /.well-known/oauth-protected-resource/mcp` and `GET /.well-known/oauth-authorization-server`
 - **Health check**: `GET http://<host>:<port>/health` -> `{ status, routeParam, targets, streamableHttp, auth }`
-- **Routing & Caching**: Downstream instances must share identical tool schemas over Streamable HTTP (`http://` or `https://`). When zero targets are configured, `tools/list` returns an empty list (`[]`); once targets exist, schemas are fetched lazily from the first reachable target and cached (clients listening on SSE receive `notifications/tools/list_changed` when tool availability transitions between empty and non-empty). Missing or unknown routing parameter values return an MCP tool error listing available instance IDs.
+- **Routing, Heterogeneous Merging & Caching**: Downstream instances use Streamable HTTP (`http://` or `https://`). On startup, all configured targets are probed concurrently (individual offline targets do not block startup; routing parameter conflicts fail startup). Tool snapshots are stored per target and merged whenever targets change:
+  - Tools present on all targets with identical descriptions and `inputSchema` keep their original definition (with the injected routing parameter).
+  - Tools present only on a subset of targets are retained with availability notes in both the tool `description` and the injected routing parameter `description` (explicitly distinguishing unprobed targets when any startup probe failed).
+  - Tools with the same name but different descriptions list grouped descriptions per instance ID.
+  - Tools with the same name but different `inputSchema` merge `properties` as a union, intersect `required`, relax conflicting constraints, and document per-instance differences in parameter descriptions (omitting inconsistent `title`/`outputSchema`/`annotations`).
+  - Clients listening on SSE receive `notifications/tools/list_changed` whenever the merged tool list changes. Missing or unknown routing parameter values return an MCP tool error listing available instance IDs; if a forwarded call fails on a probed instance known not to expose that tool, a soft hint lists known instances that do. (If an unprobed target comes online later, call `POST /api/targets/:id/reconnect` to refresh its tool snapshot.)
 
 ## Development & Tests
 

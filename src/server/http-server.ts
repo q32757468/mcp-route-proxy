@@ -18,6 +18,7 @@ import {
   validateHttpUrl
 } from '../config-schema.js';
 import type { TargetRouter } from '../router.js';
+import { RouteParamConflictError } from '../schema.js';
 import type { TargetStore } from '../target-store.js';
 import type {
   DownstreamTargetConfig,
@@ -287,32 +288,79 @@ export async function startProxyHttpServer(
       .getTargetsConfig()
       .find((item) => item.id !== targetId && item.url === url);
 
+  class SaveTargetError extends Error {
+    constructor(cause: unknown) {
+      super(cause instanceof Error ? cause.message : String(cause));
+      this.name = 'SaveTargetError';
+    }
+  }
+
   const persistAndUpsert = async (
     nextTarget: DownstreamTargetConfig,
     existingPresent: boolean,
     options: { replaceUrlConflict?: boolean } = {}
   ) => {
-    if (targetStore) {
-      const current = router.getTargetsConfig();
-      const base = options.replaceUrlConflict
-        ? current.filter(
-            (item) => item.id === nextTarget.id || item.url !== nextTarget.url
-          )
-        : current;
-      const nextTargets = existingPresent
-        ? base.map((item) => (item.id === nextTarget.id ? nextTarget : item))
-        : [...base, nextTarget];
-      await targetStore.save(nextTargets);
-    }
+    const probed = await router.probeTarget(nextTarget);
+    try {
+      if (targetStore) {
+        const current = router.getTargetsConfig();
+        const base = options.replaceUrlConflict
+          ? current.filter(
+              (item) => item.id === nextTarget.id || item.url !== nextTarget.url
+            )
+          : current;
+        const nextTargets = existingPresent
+          ? base.map((item) => (item.id === nextTarget.id ? nextTarget : item))
+          : [...base, nextTarget];
+        try {
+          await targetStore.save(nextTargets);
+        } catch (saveError) {
+          throw new SaveTargetError(saveError);
+        }
+      }
 
-    const outcome = await router.upsertTarget(nextTarget, options);
-    return {
-      statusCode: outcome.action === 'created' ? 201 : 200,
-      status: outcome.action,
-      target: router.getTarget(nextTarget.id)!,
-      toolsAvailabilityChanged: outcome.toolsAvailabilityChanged,
-      ...(outcome.replacedIds ? { replacedIds: outcome.replacedIds } : {})
-    };
+      const outcome = await router.upsertTarget(nextTarget, {
+        ...options,
+        probed
+      });
+      return {
+        statusCode: outcome.action === 'created' ? 201 : 200,
+        status: outcome.action,
+        target: router.getTarget(nextTarget.id)!,
+        toolsAvailabilityChanged: outcome.toolsAvailabilityChanged,
+        ...(outcome.replacedIds ? { replacedIds: outcome.replacedIds } : {})
+      };
+    } catch (error) {
+      await probed.client.close().catch(() => {});
+      throw error;
+    }
+  };
+
+  const sendProbeOrSaveError = (
+    res: Response,
+    routeLabel: string,
+    targetId: string,
+    targetUrl: string,
+    error: unknown
+  ): void => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof RouteParamConflictError) {
+      sendApiError(res, 409, message);
+      return;
+    }
+    if (error instanceof SaveTargetError) {
+      logger.error(`API ${routeLabel} error: ${message}`);
+      sendApiError(res, 500, 'Failed to save downstream target');
+      return;
+    }
+    logger.warn(
+      `API ${routeLabel} probe failed for target "${targetId}" (${targetUrl}): ${message}`
+    );
+    sendApiError(
+      res,
+      502,
+      `Failed to probe downstream target "${targetId}" at "${targetUrl}": ${message}`
+    );
   };
 
   app.post(API_TARGETS_PATH, async (req: Request, res: Response) => {
@@ -352,10 +400,13 @@ export async function startProxyHttpServer(
         ...(result.replacedIds ? { replacedIds: result.replacedIds } : {})
       });
     } catch (error) {
-      logger.error(
-        `API POST ${API_TARGETS_PATH} error: ${error instanceof Error ? error.message : String(error)}`
+      sendProbeOrSaveError(
+        res,
+        `POST ${API_TARGETS_PATH}`,
+        parsed.target.id,
+        parsed.target.url,
+        error
       );
-      sendApiError(res, 500, 'Failed to save downstream target');
     }
   });
 
@@ -414,7 +465,8 @@ export async function startProxyHttpServer(
         return {
           kind: 'ok' as const,
           status: upserted.status,
-          target: upserted.target
+          target: upserted.target,
+          toolsAvailabilityChanged: upserted.toolsAvailabilityChanged
         };
       });
 
@@ -427,15 +479,22 @@ export async function startProxyHttpServer(
         return;
       }
 
+      if (result.toolsAvailabilityChanged) {
+        notifyToolListChanged();
+      }
+
       res.json({
         status: result.status,
         target: result.target
       });
     } catch (error) {
-      logger.error(
-        `API PUT ${API_TARGETS_PATH}/${id} error: ${error instanceof Error ? error.message : String(error)}`
+      sendProbeOrSaveError(
+        res,
+        `PUT ${API_TARGETS_PATH}/${id}`,
+        id,
+        parsed.url,
+        error
       );
-      sendApiError(res, 500, 'Failed to update downstream target');
     }
   });
 
@@ -494,20 +553,41 @@ export async function startProxyHttpServer(
 
   app.post(`${API_TARGETS_PATH}/:id/reconnect`, async (req: Request, res: Response) => {
     const id = getSingleHeader(req.params.id);
-    if (!id || !router.getTarget(id)) {
-      sendApiError(res, 404, `Target "${id ?? ''}" not found`);
+    if (!id) {
+      sendApiError(res, 404, 'Target "" not found');
       return;
     }
 
     try {
-      const target = await router.reconnectTarget(id);
+      const outcome = await runSerializedMutation(async () => {
+        if (!router.getTarget(id)) {
+          return { kind: 'not_found' as const };
+        }
+        const prevToolsSignature = router.getToolsSignature();
+        const target = await router.reconnectTarget(id);
+        return {
+          kind: 'ok' as const,
+          target,
+          toolsChanged: router.getToolsSignature() !== prevToolsSignature
+        };
+      });
+
+      if (outcome.kind === 'not_found') {
+        sendApiError(res, 404, `Target "${id}" not found`);
+        return;
+      }
+
+      if (outcome.toolsChanged) {
+        notifyToolListChanged();
+      }
+
       res.json({
         status: 'connected',
-        target
+        target: outcome.target
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      res.status(502).json({
+      res.status(error instanceof RouteParamConflictError ? 409 : 502).json({
         error: message,
         target: router.getTarget(id) ?? null
       });

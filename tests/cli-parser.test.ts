@@ -139,7 +139,6 @@ describe('parseCliArgs', () => {
         '--allowed-hosts',
         'localhost,my-host.internal',
         '--stateless',
-        '--eager',
         '--timeout',
         '5000',
         '--oauth-client',
@@ -164,7 +163,6 @@ describe('parseCliArgs', () => {
     expect(result.config.routeParamName).toBe('proxy_target_id');
     expect(result.config.allowedHosts).toEqual(['localhost', 'my-host.internal']);
     expect(result.config.stateless).toBe(true);
-    expect(result.config.eagerConnect).toBe(true);
     expect(result.config.timeoutMs).toBe(5000);
     expect(result.config.auth).toEqual({
       tokenPath: '/auth/token',
@@ -282,7 +280,6 @@ describe('parseCliArgs', () => {
       routeParamDescription: 'Cluster target',
       allowedHosts: ['127.0.0.1', 'localhost'],
       timeoutMs: 15000,
-      eagerConnect: true,
       targets: {
         c1: 'http://127.0.0.1:4101/mcp',
         c2: 'http://127.0.0.1:4102/mcp'
@@ -314,7 +311,6 @@ describe('parseCliArgs', () => {
       routeParamDescription: 'Cluster target',
       allowedHosts: ['127.0.0.1', 'localhost'],
       timeoutMs: 15000,
-      eagerConnect: true,
       targets: [
         { id: 'c1', transportType: 'http', url: 'http://127.0.0.1:4101/mcp' },
         { id: 'c2', transportType: 'http', url: 'http://127.0.0.1:4102/mcp' }
